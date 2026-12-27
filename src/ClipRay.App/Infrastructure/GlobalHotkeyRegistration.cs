@@ -6,11 +6,23 @@ internal sealed record HotkeyRegistrationResult(IReadOnlyList<string> Failures, 
     internal static HotkeyRegistrationResult Empty { get; } = new([], []);
 }
 
-// Owns one host. Unchanged bindings survive an unrelated settings save, and a
+// Unchanged bindings survive an unrelated settings save, and a
 // rejected replacement keeps its usable old binding when that key is still free.
-internal sealed class GlobalHotkeyRegistration(IGlobalHotkeyHost host) : IDisposable
+internal sealed class GlobalHotkeyRegistration(IGlobalHotkeyHost host, IGlobalHotkeyHost? regionHost = null) : IDisposable
 {
     private readonly Dictionary<GlobalHotkey, HotkeyRegistrationRequest> _active = [];
+    private IGlobalHotkeyHost Owner(string id) =>
+        regionHost is not null && (id is "region.primary" or "region.secondary") ? regionHost : host;
+
+    internal bool IsRegistered(string id, GlobalHotkey gesture) =>
+        _active.TryGetValue(gesture, out var request) && request.Id == id;
+
+    internal IEnumerable<GlobalHotkey> ActiveFor(string id)
+    {
+        foreach (var (gesture, request) in _active)
+            if (request.Id == id + ".primary" || request.Id == id + ".secondary") yield return gesture;
+    }
+
     internal HotkeyRegistrationResult Apply(IReadOnlyList<HotkeyRegistrationRequest> desired)
     {
         var failures = new List<string>();
@@ -26,7 +38,7 @@ internal sealed class GlobalHotkeyRegistration(IGlobalHotkeyHost host) : IDispos
                 if (active.Id != request.Id) failures.Add(request.Key.ToString());
                 continue;
             }
-            if (!host.TryRegister(request.Key, request.Action))
+            if (!Owner(request.Id).TryRegister(request.Key, request.Action))
             { failures.Add(request.Key.ToString()); continue; }
             _active.Add(request.Key, request);
             foreach (var old in _active.Values.Where(a => a.Id == request.Id && a.Key != request.Key).ToArray())
@@ -38,8 +50,12 @@ internal sealed class GlobalHotkeyRegistration(IGlobalHotkeyHost host) : IDispos
     }
     private void Remove(HotkeyRegistrationRequest old, List<string> failures)
     {
-        if (host.TryUnregister(old.Key)) _active.Remove(old.Key);
+        if (Owner(old.Id).TryUnregister(old.Key)) _active.Remove(old.Key);
         else failures.Add(old.Key.ToString());
     }
-    public void Dispose() { host.Dispose(); _active.Clear(); }
+    public void Dispose()
+    {
+        try { regionHost?.Dispose(); }
+        finally { host.Dispose(); _active.Clear(); }
+    }
 }

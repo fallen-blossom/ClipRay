@@ -8,7 +8,8 @@ namespace ClipRay.App;
 internal static class RecentCaptureTrayMenu
 {
     internal static void Populate(Forms.ToolStripMenuItem menu, IReadOnlyList<RecentCaptureItem> items,
-        string language, Action<RecentCaptureItem> locate, Action<RecentCaptureItem> copy)
+        string language, Action<RecentCaptureItem> locate, Action<RecentCaptureItem> copy,
+        Action<RecentCaptureItem> copyPath)
     {
         string T(string chinese, string english) => AppInterfaceLanguage.Text(language, chinese, english);
         menu.DropDownItems.Clear();
@@ -18,6 +19,8 @@ internal static class RecentCaptureTrayMenu
             return;
         }
         var copies = new Forms.ToolStripMenuItem(T("重新复制", "Copy again")) { Name = "recentCaptureCopies" };
+        var paths = new Forms.ToolStripMenuItem(T("复制文件路径", "Copy file path")) { Name = "recentCapturePaths" };
+        var labels = new Dictionary<string, int>();
         foreach (var item in items)
         {
             var kind = item.Kind switch
@@ -28,6 +31,9 @@ internal static class RecentCaptureTrayMenu
             };
             var label = $"{item.LastWriteTimeUtc.ToLocalTime():MM-dd HH:mm:ss} · {kind}";
             var filename = Path.GetFileName(item.Path);
+            var ordinal = labels.GetValueOrDefault(label) + 1;
+            labels[label] = ordinal;
+            if (ordinal > 1) label += $" ({ordinal})";
             var entry = new Forms.ToolStripMenuItem(label)
             {
                 Name = "recentCaptureLocate",
@@ -38,10 +44,15 @@ internal static class RecentCaptureTrayMenu
             var copyEntry = new Forms.ToolStripMenuItem(label) { Name = "recentCaptureCopy", ToolTipText = filename };
             copyEntry.Click += (_, _) => copy(item);
             copies.DropDownItems.Add(copyEntry);
+            var pathEntry = new Forms.ToolStripMenuItem(label) { Name = "recentCapturePath", ToolTipText = filename };
+            pathEntry.Click += (_, _) => copyPath(item);
+            paths.DropDownItems.Add(pathEntry);
         }
         menu.DropDownItems.Add(new Forms.ToolStripSeparator());
         menu.DropDownItems.Add(copies);
+        menu.DropDownItems.Add(paths);
         TrayMenuTheme.Apply(menu.DropDown);
+        TrayMenuTheme.Apply(paths.DropDown);
         TrayMenuTheme.Apply(copies.DropDown);
     }
 }

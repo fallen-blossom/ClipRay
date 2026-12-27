@@ -119,9 +119,9 @@ public static class CleanupScheduleStatusFormatter
         {
             return status.State switch
             {
-                CleanupScheduleRegistrationState.Missing => expectedEnabled ? "Not created; save settings to retry" : "Disabled (no task)",
+                CleanupScheduleRegistrationState.Missing => expectedEnabled ? "Not created. Choose Repair schedule." : "Disabled (no task)",
                 CleanupScheduleRegistrationState.Registered => expectedEnabled ? "Created" : "Unexpected cleanup task still exists",
-                CleanupScheduleRegistrationState.Mismatched => expectedEnabled ? "Configuration mismatch; save settings to repair" : "Unexpected cleanup task still exists",
+                CleanupScheduleRegistrationState.Mismatched => expectedEnabled ? "Configuration mismatch. Choose Repair schedule." : "Unexpected cleanup task still exists",
                 CleanupScheduleRegistrationState.Unavailable when status.ErrorCode is int code => $"Cannot read (error 0x{unchecked((uint)code):X8})",
                 _ => "Cannot read",
             };
@@ -141,8 +141,8 @@ public static class CleanupScheduleStatusFormatter
         return status.State switch
         {
             CleanupScheduleRegistrationState.Registered => "已创建",
-            CleanupScheduleRegistrationState.Missing => "未创建；请保存设置重试",
-            CleanupScheduleRegistrationState.Mismatched => "配置不一致；请保存设置修复",
+            CleanupScheduleRegistrationState.Missing => "未创建，请点“修复计划”",
+            CleanupScheduleRegistrationState.Mismatched => "配置不一致，请点“修复计划”",
             CleanupScheduleRegistrationState.Unavailable when status.ErrorCode is int errorCode =>
                 $"无法读取（错误 0x{unchecked((uint)errorCode):X8}）",
             _ => "无法读取",

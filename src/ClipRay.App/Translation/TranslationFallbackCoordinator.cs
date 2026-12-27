@@ -6,7 +6,8 @@ public sealed record TranslationFallbackOutcome(
     IReadOnlyList<TranslationResult> Results,
     int RecoveredCount,
     int FailedCount,
-    IReadOnlyList<TranslationFallbackDiagnostic> Diagnostics);
+    IReadOnlyList<TranslationFallbackDiagnostic> Diagnostics,
+    int AttemptedCount = 0);
 
 public sealed class TranslationFallbackCoordinator(
     Func<TranslationRouteKind, IReadOnlyList<TranslationRequest>, CancellationToken,
@@ -81,7 +82,8 @@ public sealed class TranslationFallbackCoordinator(
                 primaryResults,
                 0,
                 failedIndices.Length,
-                diagnostics);
+                diagnostics,
+                failedIndices.Length);
         }
 
         var merged = primaryResults.ToArray();
@@ -111,7 +113,8 @@ public sealed class TranslationFallbackCoordinator(
             merged,
             recovered,
             failed,
-            diagnostics);
+            diagnostics,
+            failedIndices.Length);
     }
 
     private static void EnsureCount(int expected, int actual)

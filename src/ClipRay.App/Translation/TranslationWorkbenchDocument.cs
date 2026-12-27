@@ -125,10 +125,14 @@ public sealed class TranslationWorkbenchDocument : IDisposable
         {
             using var pixels = session.CopySource();
             var source = region.Original with { SourceText = region.Draft };
-            var plan = InPlaceLayoutService.BuildRegionPlan(pixels, [source],
-                [new TranslationResult(true, correctedText, "manual-translation")]);
-            layout = plan.Items.SingleOrDefault();
-            failure = plan.Rejections.FirstOrDefault()?.Reason;
+            var siblings = session.Regions.Where(item => item.Id != regionId)
+                .Select(item => item.Original).Prepend(source).ToArray();
+            var results = siblings.Select((item, index) => index == 0
+                ? new TranslationResult(true, correctedText, "manual-translation")
+                : new TranslationResult(true, item.SourceText, "source-preserved")).ToArray();
+            var plan = InPlaceLayoutService.BuildRegionPlan(pixels, siblings, results);
+            layout = plan.Items.SingleOrDefault(item => item.SourceRegion?.Id == source.Id);
+            failure = plan.Rejections.FirstOrDefault(item => item.Region == 1)?.Reason;
         }
         catch (Exception) { failure = "manual-layout-failed"; }
         return session.CompleteManualTranslation(regionId, attempt, layout, failure);

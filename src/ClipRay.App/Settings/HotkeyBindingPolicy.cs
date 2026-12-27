@@ -10,7 +10,9 @@ public static class HotkeyBindingPolicy
         return secondary is null ? [primary] : [primary, secondary];
     }
 
-    public static string FormatForDisplay(GlobalHotkey primary, GlobalHotkey? secondary) => string.Join(
-        " 或 ",
-        Active(primary, secondary).Select(HotkeyDisplayFormatter.Format));
+    public static string FormatForDisplay(GlobalHotkey primary, GlobalHotkey? secondary) =>
+        FormatForDisplay(Active(primary, secondary), "zh-CN");
+
+    internal static string FormatForDisplay(IEnumerable<GlobalHotkey> active, string language) =>
+        string.Join(AppInterfaceLanguage.Text(language, " 或 ", " or "), active.Select(HotkeyDisplayFormatter.Format));
 }

@@ -10,6 +10,18 @@ public sealed record TranslationRunClassification(
 
 public static class TranslationRunClassifier
 {
+    internal static IReadOnlyDictionary<string, int>? LayoutReasons(IReadOnlyList<InPlaceLayoutRejection>? rejections)
+    {
+        if (rejections is not { Count: > 0 }) return null;
+        return rejections.DistinctBy(static entry => entry.Region)
+            .GroupBy(static entry => entry.Reason switch
+            {
+                "identity-pixels-preserved" or "unsafe-background" or "text-too-small" or "text-does-not-fit" => entry.Reason,
+                _ => "other"
+            })
+            .ToDictionary(static group => group.Key, static group => group.Count(), StringComparer.Ordinal);
+    }
+
     public static bool TryClassify(
         ApplicationTranslationOutcome outcome,
         out TranslationRunClassification classification)

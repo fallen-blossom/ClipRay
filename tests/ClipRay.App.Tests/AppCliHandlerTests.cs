@@ -49,6 +49,7 @@ internal static partial class BackgroundTask5Tests
             && environment.SelectedOptions==saved.CreateRecordingVideoOptions(),"CLI lost saved options or opened interactive recording controls.");
         var mismatch = await app.HandleCliAsync(Request("recording-stop") with { RunId=Guid.NewGuid() });
         Check(!mismatch.Success && app.RecordingController.ActiveRunId==firstId,"An unrelated stop ID stopped this recording.");
+        environment.Videos[0].Emit();
         finalizeGate.Reset();
         var pending = await app.HandleCliAsync(Request("recording-stop") with { RunId=firstId });
         var pendingData = JsonSerializer.SerializeToElement(pending.Data);
@@ -71,6 +72,7 @@ internal static partial class BackgroundTask5Tests
         var secondId = app.RecordingController.ActiveRunId!.Value;
         Check(!(await app.HandleCliAsync(Request("recording-stop") with { RunId=firstId })).Success
             && app.RecordingController.ActiveRunId==secondId,"A stale stop ID stopped a newer run.");
+        environment.Videos[1].Emit();
         finalizeGate.Reset();
         var secondPending = await app.HandleCliAsync(Request("recording-stop") with { RunId=secondId });
         var secondData = JsonSerializer.SerializeToElement(secondPending.Data);

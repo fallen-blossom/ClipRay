@@ -140,6 +140,8 @@ internal static class LiveTranslationLayoutCacheTests
     }
     public static void NewParagraphKeepsEstablishedFontTier()
     {
+        // Historical name retained for command/catalog compatibility. A new
+        // source node owns its measured typography; there is no session tier.
         var bounds=new PixelRect(10,10,400,60);
         var block=new OcrTextBlock("First complete sentence.",bounds,[]);
         var region=new VisualTextRegion("first",block.Text,[block],bounds,VisualTextRole.Body,VisualStructureConfidence.High);
@@ -155,24 +157,43 @@ internal static class LiveTranslationLayoutCacheTests
             SourceRegion=region with {Id="next",SourceText="A newly visible paragraph.",Bounds=new(10,110,400,60)},
             TextLayout=layout with {FontSizePixels=28}};
         var stable=cache.Update(new("Machine","completed",[next]),[new(0,100,500,100)]);
-        if(stable.LayoutItems.Single().TextLayout!.FontSizePixels != 24
+        if(stable.LayoutItems.Single().TextLayout!.FontSizePixels != 28
             || stable.LayoutItems.Single().Text != next.Text)
-            throw new Exception("A new paragraph changed an established font tier or reused old text.");
+            throw new Exception("A new paragraph inherited another node's font or reused old text.");
+
+        cache = new LiveTranslationLayoutCache();
+        cache.Update(new("Machine", "completed", [first]), [new(0, 0, 500, 100)]);
+        var noisySameNode = first with { TextLayout = layout with { FontSizePixels = 23.5 } };
+        var sameNode = cache.Update(new("Machine", "completed", [noisySameNode]),
+            [new(0, 0, 500, 100)]).LayoutItems.Single();
+        if (sameNode.TextLayout!.FontSizePixels != 24)
+            throw new Exception("One node's fitting font was not stable within its measured ink resolution.");
     }
     public static void SameSemanticSourceKeepsFirstTypography()
     {
+        // Historical name retained: source stability permits typography reuse,
+        // never overwriting a corrected translation or a materially new fit.
         var bounds=new PixelRect(10,10,200,50);
         var block=new OcrTextBlock("The limit is 3.",bounds,[]);
         var region=new VisualTextRegion("one",block.Text,[block],bounds,VisualTextRole.Body,VisualStructureConfidence.High);
         var layout=new TranslationTextLayout(true,20,24,SourceFontWeight.Normal,SourceFontCategory.SansSerif,false,SourceTextAlignment.Left,0,"Microsoft YaHei UI");
+        var style = new SourceVisualStyle(Color.White, 15, 24, SourceFontWeight.Normal,
+            SourceFontCategory.SansSerif, false, SourceTextAlignment.Left, 0, VisualStyleConfidence.High, 20);
         var first=new InPlaceLayoutItem(block,"限制是3。",bounds,InPlaceBackgroundMode.FlatSampled,Color.Black,Color.White,
-            TextLayout:layout,SourceRegion:region);
+            SourceStyle:style,TextLayout:layout,SourceRegion:region);
         var cache=new LiveTranslationLayoutCache();
         cache.Update(new("Machine","completed",[first]),[new Rectangle(0,0,300,100)]);
         var candidate=first with { Text="另一种译文3。",TextLayout=layout with { FontSizePixels=12 } };
         var stable=cache.Update(new("Machine","completed",[candidate]),[new Rectangle(0,0,300,100)]);
-        if(stable.LayoutItems[0].Text!=first.Text || stable.LayoutItems[0].TextLayout!=layout)
-            throw new Exception("The same semantic source changed its established text or typography.");
+        if(stable.LayoutItems[0].Text!=candidate.Text || stable.LayoutItems[0].TextLayout!.FontSizePixels!=12)
+            throw new Exception("The same source hid a corrected translation or materially changed fit.");
+
+        cache = new LiveTranslationLayoutCache();
+        cache.Update(new("Machine", "completed", [first]), [new Rectangle(0, 0, 300, 100)]);
+        var noisy = candidate with { TextLayout = layout with { FontSizePixels = 19.5 } };
+        stable = cache.Update(new("Machine", "completed", [noisy]), [new Rectangle(0, 0, 300, 100)]);
+        if (stable.LayoutItems[0].Text != noisy.Text || stable.LayoutItems[0].TextLayout!.FontSizePixels != 20)
+            throw new Exception("Reliable same-node font stabilization lost the current translation.");
         var changed=candidate with {SourceRegion=region with {SourceText="The limit is 8."},Text="限制是8。"};
         if(cache.Update(new("Machine","completed",[changed]),[new Rectangle(0,0,300,100)]).LayoutItems[0].Text!=changed.Text)
             throw new Exception("Typography cache hid a real numeric content change.");

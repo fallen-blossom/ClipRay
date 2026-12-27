@@ -10,4 +10,5 @@
     <Nullable>enable</Nullable>
     <UseWPF>true</UseWPF>
   </PropertyGroup>
+  <Import Project="../FixtureAssets.targets" />
 </Project>

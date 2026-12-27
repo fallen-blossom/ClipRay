@@ -162,9 +162,9 @@ internal static partial class BackgroundTask5Tests
                     "Unavailable audio device advertised or created a nonexistent recovery file.");
             else
             {
-                var expected = stage == RecordingStartupStage.AudioEncoder ? paths.PartialPath : paths.FinalPath;
-                Check(message.Contains(expected) && File.ReadAllBytes(expected).SequenceEqual(Backend.Bytes),
-                    "Silent prompt omitted or changed the actual existing recording file.");
+                Check(message.Contains(paths.PartialPath) && File.ReadAllBytes(paths.PartialPath).SequenceEqual(Backend.Bytes)
+                    && !File.Exists(paths.FinalPath),
+                    "Silent prompt omitted the partial file or published it before video capture began.");
             }
             Check(env.Copies == 0 && !app.RecordingController.IsBusy, "Cancelled silent choice copied output or retained a released owner.");
         }

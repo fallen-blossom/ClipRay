@@ -4,7 +4,15 @@ ClipRay's own code uses PolyForm Noncommercial 1.0.0. The components listed belo
 
 ## .NET dependencies
 
-`SourceVisualStyleEstimator` reuses MORT's `OverlayColorAnalyzer` (MIT), pinned to commit `e8adc8c82168b4875c91b0ed6a38f1fca4e3634f` from https://github.com/kmonkeyhead/MORT. The algorithm body is retained under `src/ClipRay.App/Translation/Upstream/Mort`; only its namespace and source header change. The original MIT notice is included as `licenses/mort-MIT.txt`. No upstream updater, network client or native subproject is bundled with this reuse.
+The screen paragraph segmenter uses PdfPig 0.1.16, pinned to upstream commit
+`a7bb35662bbbf405efddad50aedc9bcdcf515afc` (Apache-2.0). Real OCR words are adapted
+to its geometry types; OCR physical lines are retained and passed to Docstrum's
+public structural-block stage inside ClipRay's column/cell/surface boundaries.
+No PDF parser, network client, telemetry, updater, or font downloader is invoked
+by this integration. The full upstream license, including PDFBox/Adobe and other
+third-party notices, is retained at `licenses/nuget/PdfPig-0.1.16/LICENSE.txt`.
+
+`SourceVisualStyleEstimator` reuses MORT's `OverlayColorAnalyzer` (MIT), pinned to commit `e8adc8c82168b4875c91b0ed6a38f1fca4e3634f` from https://github.com/kmonkeyhead/MORT. Its algorithm body is retained with only namespace and source-header changes. ClipRay also adapts the same revision's view-rectangle collision partitioner from `TransFormOver.cs`, preserving the geometric algorithm while replacing upstream UI data types with a thin local adapter. Both implementations and source hashes are recorded under `src/ClipRay.App/Translation/Upstream/Mort`. The original MIT notice is included as `licenses/mort-MIT.txt`. No upstream updater, network client or native subproject is bundled with this reuse.
 
 The following versions were checked against `src/ClipRay.App/packages.lock.json` and the corresponding cached NuGet package metadata on 2026-10-06. Their original packaged license/notice files and NuGet metadata are retained under `licenses/nuget`. For MIT expression-only packages, the permission text is accompanied by the package's original copyright metadata. `scripts/Collect-PackageNotices.ps1` reproduces this collection from the pinned package cache.
 
@@ -94,6 +102,20 @@ The Full installer bundles the `llama-cli` runtime and its required libraries fr
 Source: https://github.com/ggml-org/llama.cpp
 
 License: MIT. A complete copy is distributed as `licenses/llama.cpp-MIT.txt`.
+
+## Umi-OCR layout processing
+
+ClipRay incorporates a C# port of Umi-OCR's `gap_tree.py` layout tree, preserving its
+continuous-whitespace column analysis and reading-order algorithm. It does not include
+the upstream application, network services, plugins or model downloaders.
+
+Source: https://github.com/hiroi-sora/Umi-OCR
+
+Pinned revision: `83173efc4f4453b41223ea96d63d44534bf0505c`.
+
+License: MIT. The complete license is distributed as `licenses/umi-ocr-MIT.txt`.
+Source file hashes and port adaptations are recorded beside the implementation in
+`Translation/Upstream/Umi/SOURCE-EXPLANATION.md`.
 
 ## Lucide Icons
 

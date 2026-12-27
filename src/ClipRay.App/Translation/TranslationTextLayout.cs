@@ -16,19 +16,93 @@ public sealed record TranslationTextLayout(
     double RotationDegrees,
     string FontFamilyName)
 {
+    public ParagraphRenderPlan? RenderPlan { get; init; }
     public IReadOnlyList<TranslatedVisualStyleRun> StyleRuns { get; init; } = [];
     public double SourceFontSizePixels { get; init; }
+    // First baseline relative to the target item Bounds.Top. Null retains the
+    // legacy origin when source evidence or target clearance is insufficient.
+    public double? BaselineOffsetPixels { get; init; }
 }
 
 public static class TranslationTextLayoutPolicy
 {
-    internal static double MeasureSourceInkRatio(string text, SourceFontCategory category)
+    internal readonly record struct SourceMetrics(double InkHeightPerEm, double InkTopPerEm, double BaselinePerEm);
+
+    internal static SourceMetrics MeasureSourceMetrics(string text, SourceFontCategory category,
+        SourceFontWeight weight = SourceFontWeight.Normal, bool italic = false)
     {
-        var style = new SourceVisualStyle(System.Drawing.Color.Black,100,150,
-            SourceFontWeight.Normal,category,false,SourceTextAlignment.Left,0,VisualStyleConfidence.High);
-        var geometry = Format(text,100_000,100,150,style,FontFamilyFor(category),System.Windows.Media.Brushes.Black)
-            .BuildGeometry(new System.Windows.Point(0,0));
-        return Math.Clamp(geometry.Bounds.Height / 100, .45, 1.35);
+        var cache = SourceMeasurementScope.Current;
+        var key = (text, category, weight, italic);
+        if (cache is not null && cache.Metrics.TryGetValue(key, out var measured)) return measured;
+        var started = TranslationPipelineTrace.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        const double em = 100;
+        var style = new SourceVisualStyle(System.Drawing.Color.Black, em, em * 1.5,
+            weight, category, italic, SourceTextAlignment.Left, 0, VisualStyleConfidence.High);
+        var formatted = Format(text, 100_000, em, em * 1.5, style,
+            FontFamilyFor(category), System.Windows.Media.Brushes.Black);
+        var ink = cache is not null && TryMeasureVerticalInk(formatted, cache, out var vertical)
+            ? vertical : formatted.BuildGeometry(new System.Windows.Point()).Bounds;
+        var result = new SourceMetrics(Math.Clamp(ink.Height / em, .45, 1.35), ink.Top / em, formatted.Baseline / em);
+        cache?.Metrics.TryAdd(key, result);
+        if (started != 0) TranslationPipelineTrace.Record("source_metric_measurement", new {
+            Text = text, Category = category, Weight = weight, Italic = italic,
+            Milliseconds = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds });
+        return result;
+    }
+
+    // Keep WPF shaping, fallback fonts and baseline offsets. We only need the
+    // vertical extrema here, so a boolean union of all the glyph paths would
+    // throw away most of its work. Nonstandard drawings keep the geometry path.
+    private static bool TryMeasureVerticalInk(FormattedText formatted, SourceMeasurementScope cache, out Rect ink)
+    {
+        var drawing = new DrawingGroup();
+        using (var context = drawing.Open()) context.DrawText(formatted, new System.Windows.Point());
+        ink = Rect.Empty;
+        return Accumulate(drawing, ref ink) && !ink.IsEmpty;
+
+        bool Accumulate(Drawing current, ref Rect bounds)
+        {
+            if (current is DrawingGroup group)
+            {
+                if (group.Transform is { Value.IsIdentity: false } || group.ClipGeometry is not null) return false;
+                foreach (var child in group.Children)
+                    if (!Accumulate(child, ref bounds)) return false;
+                return true;
+            }
+            if (current is not GlyphRunDrawing { GlyphRun: { IsSideways: false } run }) return false;
+            var offsets = run.GlyphOffsets;
+            for (var i = 0; i < run.GlyphIndices.Count; i++)
+            {
+                var glyph = run.GlyphIndices[i];
+                var em = run.FontRenderingEmSize;
+                var key = (run.GlyphTypeface, glyph, em);
+                if (!cache.Outlines.TryGetValue(key, out var rect))
+                {
+                    rect = run.GlyphTypeface.GetGlyphOutline(glyph, em, em).Bounds;
+                    cache.Outlines.Add(key, rect);
+                }
+                if (rect.IsEmpty) continue;
+                rect.Offset(0, run.BaselineOrigin.Y - (offsets is null ? 0 : offsets[i].Y));
+                bounds.Union(rect);
+            }
+            return true;
+        }
+    }
+
+    internal static double MeasureSourceInkRatio(string text, SourceFontCategory category)
+        => MeasureSourceMetrics(text, category).InkHeightPerEm;
+
+    internal static TranslationTextLayout WithBaselineIfFits(string text, PixelRect bounds,
+        TranslationTextLayout layout, double? baselineOffsetPixels)
+    {
+        var cleared = layout with { BaselineOffsetPixels = null };
+        if (!layout.ShouldRender || baselineOffsetPixels is not { } baseline || !double.IsFinite(baseline)
+            || Math.Abs(layout.RotationDegrees) > .001) return cleared;
+        var formatted = Format(text, bounds.Width, layout, System.Windows.Media.Brushes.Black);
+        var ink = formatted.BuildGeometry(new System.Windows.Point()).Bounds;
+        var origin = baseline - formatted.Baseline;
+        return !ink.IsEmpty && origin + ink.Top >= 0 && origin + ink.Bottom <= bounds.Height
+            ? layout with { BaselineOffsetPixels = baseline } : cleared;
     }
     public const double VisibleGlyphRatio = 0.72;
     public const double MinimumReadableFontSizePixels = 9;
@@ -268,7 +342,7 @@ public static class TranslationTextLayoutPolicy
         _ => FontWeights.Normal,
     };
 
-    private static string FontFamilyFor(SourceFontCategory category) => category switch
+    internal static string FontFamilyFor(SourceFontCategory category) => category switch
     {
         SourceFontCategory.Monospace => "Cascadia Mono, Consolas, Microsoft YaHei UI",
         SourceFontCategory.Serif => "Georgia, Times New Roman, Microsoft YaHei UI",

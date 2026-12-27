@@ -1,0 +1,10 @@
+<Project>
+  <!-- These test fixtures exercise capture, rendering or an explicitly supplied
+       worker. Preserve assemblies and licenses, without staging App model trees. -->
+  <Target Name="TrimFixtureModelCopies" AfterTargets="GetCopyToOutputDirectoryItems">
+    <ItemGroup>
+      <_SourceItemsToCopyToOutputDirectory Remove="@(_SourceItemsToCopyToOutputDirectory)"
+          Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(_SourceItemsToCopyToOutputDirectory.TargetPath)', '(?i)^(models|machine-translation)[\\/]'))" />
+    </ItemGroup>
+  </Target>
+</Project>

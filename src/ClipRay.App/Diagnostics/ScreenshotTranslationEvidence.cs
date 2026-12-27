@@ -178,6 +178,26 @@ internal sealed class ScreenshotTranslationEvidence : IDisposable
         }
     }
 
+    // The on-screen layer and status are already committed. This independent
+    // offscreen preview still needs an STA, but must not run inline ahead of
+    // WPF's pending layout, paint and user input. Keep the evidence owner alive
+    // until completion without publishing any later UI state from this task.
+    internal async Task SaveRenderedLayerAfterUiAsync(System.Windows.Threading.Dispatcher dispatcher,
+        Func<BitmapSource> render)
+    {
+        try
+        {
+            await dispatcher.InvokeAsync(() => SaveRenderedLayer(render),
+                System.Windows.Threading.DispatcherPriority.Background).Task.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // A dispatcher shutdown can abort the optional preview. Do not
+            // change the status, retry scope or cost of a delivered translation.
+            lock (_gate) _writeFailures++;
+        }
+    }
+
     internal void SaveRenderedLayer(Func<BitmapSource> render)
     {
         lock (_gate)

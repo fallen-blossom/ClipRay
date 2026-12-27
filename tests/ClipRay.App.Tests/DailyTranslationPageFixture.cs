@@ -3,7 +3,7 @@ using System.Drawing.Text;
 
 internal static class DailyTranslationPageFixture
 {
-    internal static Bitmap Create(out IReadOnlyList<string> sourceLines)
+    internal static Bitmap Create(out IReadOnlyList<string> sourceLines, bool includeCalendar = false, bool includeHeading = false)
     {
         var truth=new List<string>();
         var bitmap=new Bitmap(1280,620);
@@ -22,6 +22,12 @@ internal static class DailyTranslationPageFixture
         Draw(670,230,26,Color.FromArgb(35,35,35),"CONTINUE");
         Draw(670,302,22,Color.FromArgb(35,35,35),"OpenAI provides an optional online service.",
             "Local translation keeps the image on this device.");
+        if (includeCalendar)
+        {
+            Draw(26,400,22,Color.FromArgb(35,35,35),"Sunday");
+            Draw(670,400,22,Color.FromArgb(113,118,123),"2:00 AM");
+        }
+        if (includeHeading) Draw(26,400,30,Color.FromArgb(35,35,35),"NFL");
         Draw(26,450,24,Color.FromArgb(195,45,50),"WARNING");
         Draw(26,500,22,Color.FromArgb(35,35,35),"Do not close the application while saving.",
             "Wait for the completion message before exiting.");

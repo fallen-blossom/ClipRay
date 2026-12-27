@@ -196,12 +196,14 @@ public sealed class ScrollCaptureSession : IDisposable
         try
         {
             SetState(ScrollCaptureState.Capturing);
-            Directory.CreateDirectory(_tempSessionDirectory);
             ThrowIfStopping(cancellationToken);
             _diagnostics?.RecordEvent("capture_started", new { _physicalPixelRegion.Width, _physicalPixelRegion.Height, Mode = _mode.ToString() });
             previous = _capture.Capture(_physicalPixelRegion);
+            stage = "persist";
+            Directory.CreateDirectory(_tempSessionDirectory);
             Persist(previous, segments, 0);
             overlaps.Add(0);
+            stage = "preview";
             preview = CreatePreview(null, previous, 0, previous.Size, previous.Size);
             PublishPreview(preview, compositeSize);
             ProgressChanged?.Invoke(this, new ScrollCaptureProgress(segments.Count));
@@ -238,6 +240,7 @@ public sealed class ScrollCaptureSession : IDisposable
                 }
                 stage = "settle";
                 await _settler.WaitForSettleAsync(_options.EffectiveSettleDelay, cancellationToken);
+                ThrowIfStopping(cancellationToken);
                 stage = "capture";
                 _diagnostics?.RecordEvent("poll_started", new { Poll = poll, Frames = segments.Count });
                 using var current = _capture.Capture(_physicalPixelRegion);

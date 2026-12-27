@@ -5,6 +5,7 @@ using System.Globalization;
 using ClipRay.Core.Geometry;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
+using Windows.Security.Cryptography;
 using Windows.Storage.Streams;
 using ClipRay.App.Infrastructure;
 
@@ -13,6 +14,11 @@ namespace ClipRay.App.Ocr;
 public sealed record OcrWordEvidence(string EngineId, string ModelId, string? Script, double? RawScore,
     string? ModelSha256 = null, string? AlternativeText = null)
 {
+    // Crop margins are useful for recognition, but should not count as
+    // glyphs when the user selects one line tightly. Fractions survive scale
+    // restoration and translation of the capture into screen coordinates.
+    internal (double Top, double Height)? RelativeInkBand { get; init; }
+
     public static OcrWordEvidence FromScriptCandidate(ScriptOcrCandidate candidate, string modelId)
     {
         ArgumentNullException.ThrowIfNull(candidate);
@@ -24,8 +30,19 @@ public sealed record OcrWordEvidence(string EngineId, string ModelId, string? Sc
 
 public sealed record OcrWord(string Text, PixelRect Bounds, OcrWordEvidence? Evidence = null)
 {
+    internal PixelRect SelectionFootprint => Evidence?.RelativeInkBand is { } band
+        ? new(Bounds.Left, Bounds.Top + Bounds.Height * band.Top, Bounds.Width, Bounds.Height * band.Height)
+        : Bounds;
     public bool IsDetectedLine { get; init; }
+    // Per-frame evidence from this screenshot, never cached with a line's text.
+    internal bool IsColumnIcon { get; init; }
     public IReadOnlyList<OcrWord> RecognitionWords { get; init; } = [];
+    public OcrNativeWhitespaceRepair? NativeWhitespaceRepair { get; init; }
+}
+
+public sealed record OcrNativeWhitespaceRepair(string Text, IReadOnlyList<OcrWord> Words, string EvidenceKind)
+{
+    public const string FieldBoundaryEvidence = "primary-ctc-pixel-field-boundary";
 }
 
 public sealed record OcrTextBlock(string Text, PixelRect Bounds, IReadOnlyList<OcrWord> Words)
@@ -37,7 +54,10 @@ public sealed record OcrTextBlock(string Text, PixelRect Bounds, IReadOnlyList<O
     public PixelRect? SelectionBounds { get; init; }
 }
 
-public sealed record OcrRecognitionResult(bool IsSuccess, IReadOnlyList<OcrTextBlock> Blocks, string Status);
+public sealed record OcrRecognitionResult(bool IsSuccess, IReadOnlyList<OcrTextBlock> Blocks, string Status)
+{
+    internal OcrStageTiming? Timing { get; init; }
+}
 
 public interface IOcrRuntime
 {
@@ -61,13 +81,30 @@ public sealed class OcrService : IDisposable, IAsyncDisposable
         if(_idleFailure is not null)throw new InvalidOperationException("The OCR idle owner failed retirement.",_idleFailure);
         return _runtime ??= _runtimeFactory(); } } }
 
-    public OcrService() : this(static () => new FastFirstOcrRuntime(
-        new CommonScriptOcrRuntime(includeKorean: true),
-        new FastFirstOcrRuntime(new ScriptSupplementalOcrRuntime(
-                new RapidOcrRuntime(),
-                new RapidOcrRuntime(useKoreanSupplement: true),
-                ScriptSupplementalOcr.ContainsHangul),
-            new WindowsOcrRuntime()))) { }
+    private readonly bool _screenCapture;
+    private readonly OcrStageMeter? _meter;
+    public OcrService() : this(new OcrStageMeter()) { }
+
+    private OcrService(OcrStageMeter meter) : this(() => ComposeDefaultRuntime(
+        new CommonScriptOcrRuntime(includeKorean: true, screenCapture: true, observeStage: meter.Record),
+        new RapidOcrRuntime(reviewMeter: meter), new RapidOcrRuntime(useKoreanSupplement: true), new WindowsOcrRuntime(), meter.Record))
+    {
+        _screenCapture = true;
+        _meter = meter;
+    }
+
+    internal static FastFirstOcrRuntime ComposeDefaultRuntime(
+        IOcrRuntime shared, IOcrRuntime multilingual, IOcrRuntime korean, IOcrRuntime windows,
+        Action<OcrRuntimeStageTrace>? observe = null)
+    {
+        FastFirstOcrRuntime Fallback(IOcrRuntime reader) => new(
+            new ScriptSupplementalOcrRuntime(reader, korean, ScriptSupplementalOcr.ContainsHangul), windows);
+        // The compact view borrows the normal fallback's readers. No additional
+        // model or session is allocated, and the normal owner releases them once.
+        var compact = multilingual is RapidOcrRuntime rapid
+            ? Fallback(new RapidOcrRuntime.CompactRegionReader(rapid)) : null;
+        return new(shared, Fallback(multilingual), observe: observe, compactReview: compact);
+    }
 
     public OcrService(Func<IOcrRuntime> runtimeFactory, string? successStatus = null, TimeProvider? clock=null, TimeSpan? idleTimeout=null)
     {
@@ -81,14 +118,14 @@ public sealed class OcrService : IDisposable, IAsyncDisposable
     }
 
     public static OcrService CreateForEnglishMachine(IOcrRuntime? english = null, IOcrRuntime? fallback = null) =>
-        new(() => {
-            var primary = new FastFirstOcrRuntime(
+        new(() => english is null && fallback is null
+            ? new FastFirstOcrRuntime(new CommonScriptOcrRuntime(includeKorean: true),
+                new FastFirstOcrRuntime(new RapidOcrRuntime(), new WindowsOcrRuntime(), reviewPartial: false),
+                reviewPartial: false)
+            : new FastFirstOcrRuntime(
                 english ?? new WindowsOcrRuntime("en-US", englishOnly: true),
-                fallback ?? new RapidOcrRuntime(useLatinModel: true));
-            return english is null && fallback is null
-                ? new CommonScriptOcrRuntime(includeKorean: true)
-                : primary;
-        }, "Local common-script OCR completed (shared line detection and script recognition).");
+                fallback ?? new RapidOcrRuntime(useLatinModel: true)),
+            "Local OCR completed (common-script OCR with PP-OCRv6 and Windows fallback).");
 
     public static OcrService CreateForCommonMachine() => CreateForEnglishMachine();
 
@@ -120,33 +157,37 @@ public sealed class OcrService : IDisposable, IAsyncDisposable
         {
             var plan = OcrPreprocessingPlan.Create(owned.Width, owned.Height);
             phase.Restart();
-            using var prepared = plan.CreatePreparedBitmap(owned);
+            using var scaled = plan.Scale == 1 ? null : plan.CreatePreparedBitmap(owned);
+            var prepared = scaled ?? owned;
             var prepareMilliseconds = phase.Elapsed.TotalMilliseconds;
             phase.Restart();
+            _meter?.Reset();
             var words = await Runtime.RecognizeAsync(prepared, cancellationToken).ConfigureAwait(false);
             var runtimeMilliseconds = phase.Elapsed.TotalMilliseconds;
             phase.Restart();
             OcrWord RestoreWord(OcrWord word) => word with { Bounds = plan.Restore(word.Bounds),
-                RecognitionWords = word.RecognitionWords.Select(RestoreWord).ToArray() };
+                RecognitionWords = word.RecognitionWords.Select(RestoreWord).ToArray(),
+                NativeWhitespaceRepair = word.NativeWhitespaceRepair is { } repair ? repair with {
+                    Words = Array.AsReadOnly(repair.Words.Select(RestoreWord).ToArray()) } : null };
             var restored = words.Select(RestoreWord).ToArray();
             var blocks = OcrBlockGrouping.GroupWords(restored);
-            if (OcrStyleGeometryRefiner.NeedsRefinement(owned, blocks))
+            try
             {
-                try
-                {
-                    var geometry = await new WindowsOcrRuntime("en-US")
-                        .RecognizeAsync(owned, cancellationToken).ConfigureAwait(false);
-                    blocks = OcrStyleGeometryRefiner.Refine(blocks, geometry);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-                catch { /* Optional style geometry must never discard primary text. */ }
+                blocks = await OcrStyleGeometryRefiner.RefineSelectedAsync(owned, blocks,
+                    static (image, token) => new WindowsOcrRuntime("en-US").RecognizeAsync(image, token),
+                    cancellationToken, packSparse: _screenCapture).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch { /* Optional style geometry must never discard primary text. */ }
             try { observe?.Invoke(new(owned.Width,owned.Height,plan.Scale,prepared.Width,prepared.Height,
                 words.Select(w => new OcrLineTrace(w.Bounds,w.IsDetectedLine,w.Evidence?.EngineId,w.Evidence?.ModelId,w.Evidence?.RawScore,w.Text.Length)).ToArray(),blocks.Count,clock.ElapsedMilliseconds)
                 { CopyMilliseconds = copyMilliseconds, ServiceWaitMilliseconds = serviceWaitMilliseconds,
                     PrepareMilliseconds = prepareMilliseconds, RuntimeMilliseconds = runtimeMilliseconds,
                     GroupMilliseconds = phase.Elapsed.TotalMilliseconds }); } catch { }
-            return new OcrRecognitionResult(true, blocks, _successStatus);
+            return new OcrRecognitionResult(true, blocks, _successStatus)
+            {
+                Timing = _meter?.Snapshot(serviceWaitMilliseconds, runtimeMilliseconds, phase.Elapsed.TotalMilliseconds)
+            };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -245,11 +286,13 @@ public static class OcrBlockGrouping
             var bottom = sorted.Max(static word => word.Bounds.Bottom);
             var parent = sorted.Length == 1 && sorted[0].IsDetectedLine && sorted[0].RecognitionWords.Count > 0
                 ? sorted[0] : null;
-            return new OcrTextBlock(JoinLine(sorted), new PixelRect(left, top, right - left, bottom - top),
-                parent?.RecognitionWords ?? sorted)
+            var repair = parent?.NativeWhitespaceRepair;
+            return new OcrTextBlock(repair?.Text ?? JoinLine(sorted), new PixelRect(left, top, right - left, bottom - top),
+                repair?.Words ?? parent?.RecognitionWords ?? sorted)
             {
                 PrimaryRecognitionText = parent?.Text,
                 PrimaryRecognitionWords = parent is null ? [] : [parent],
+                WhitespaceRepair = repair?.EvidenceKind,
             };
         }).OrderBy(static block => block.Bounds.Top).ThenBy(static block => block.Bounds.Left).ToArray();
     }
@@ -349,24 +392,14 @@ internal sealed class WindowsOcrRuntime : IOcrRuntime
             : _englishOnly
             ? OcrLanguageSelector.SelectEnglish(availableTags)
             : OcrLanguageSelector.Select(availableTags, _preferredLanguage, CultureInfo.CurrentUICulture.Name);
-        var png = await OcrBitmapEncoder.EncodePngAsync(bitmap, null, cancellationToken).ConfigureAwait(false);
-        using var stream = new InMemoryRandomAccessStream();
-        using (var writer = new DataWriter(stream))
-        {
-            writer.WriteBytes(png);
-            await writer.StoreAsync().AsTask(cancellationToken).ConfigureAwait(false);
-            writer.DetachStream();
-        }
-        stream.Seek(0);
-        var decoder = await BitmapDecoder.CreateAsync(stream).AsTask(cancellationToken);
-        using var softwareBitmap = await decoder.GetSoftwareBitmapAsync().AsTask(cancellationToken);
         var language = available.Single(item => string.Equals(item.LanguageTag, selectedTag, StringComparison.OrdinalIgnoreCase));
         var engine = OcrEngine.TryCreateFromLanguage(language);
         if (engine is null)
         {
             throw new OcrUnavailableException("The selected local Windows OCR language is unavailable.");
         }
-        var result = await engine.RecognizeAsync(softwareBitmap).AsTask(cancellationToken);
+        using var softwareBitmap = await CreateSoftwareBitmapAsync(bitmap, cancellationToken).ConfigureAwait(false);
+        var result = await engine.RecognizeAsync(softwareBitmap).AsTask(cancellationToken).ConfigureAwait(false);
         var words = new List<OcrWord>();
         foreach (var line in result.Lines)
         foreach (var word in line.Words)
@@ -376,6 +409,28 @@ internal sealed class WindowsOcrRuntime : IOcrRuntime
                 new OcrWordEvidence("windows-ocr", selectedTag, null, null)));
         }
         return words;
+    }
+
+    internal static async Task<SoftwareBitmap> CreateSoftwareBitmapAsync(Bitmap bitmap, CancellationToken token)
+    {
+        var pixels = await Task.Run(() => OcrBitmapPixels.TryCopyOpaqueBgra(bitmap, token), token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        if (pixels is not null)
+            return SoftwareBitmap.CreateCopyFromBuffer(CryptographicBuffer.CreateFromByteArray(pixels),
+                BitmapPixelFormat.Bgra8, bitmap.Width, bitmap.Height, BitmapAlphaMode.Premultiplied);
+
+        // Preserve the original pixel conversion for transparent inputs.
+        var png = await OcrBitmapEncoder.EncodePngAsync(bitmap, null, token).ConfigureAwait(false);
+        using var stream = new InMemoryRandomAccessStream();
+        using (var writer = new DataWriter(stream))
+        {
+            writer.WriteBytes(png);
+            await writer.StoreAsync().AsTask(token).ConfigureAwait(false);
+            writer.DetachStream();
+        }
+        stream.Seek(0);
+        var decoder = await BitmapDecoder.CreateAsync(stream).AsTask(token).ConfigureAwait(false);
+        return await decoder.GetSoftwareBitmapAsync().AsTask(token).ConfigureAwait(false);
     }
 }
 

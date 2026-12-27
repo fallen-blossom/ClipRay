@@ -13,6 +13,7 @@ using ClipRay.App.Scrolling;
 using ClipRay.App.Settings;
 using ClipRay.App.Translation;
 using ClipRay.Core.Geometry;
+using Forms = System.Windows.Forms;
 
 internal static partial class BackgroundTask6Tests
 {
@@ -26,7 +27,7 @@ internal static partial class BackgroundTask6Tests
         BackgroundTask3LifetimeTests.Set(app,"_paths",new ApplicationPathSet(root,root,Path.Combine(root,"pieces"),root,"fixture",Path.Combine(root,"diagnostics")));
         BackgroundTask3LifetimeTests.Set(app,"_outputService",new ImageOutputService(settings.ScreenshotDirectory,copy,clipboard:_=>{}));
         BackgroundTask3LifetimeTests.Set(app,"_longCaptureOutputService",new ImageOutputService(settings.LongCaptureDirectory,copy,OutputArtifactKind.LongCapture,clipboard:_=>{}));
-        app.OutputWarningOverride=_=>OnFixtureUiThread();app.ImageFeedbackOverride=(_,_)=>OnFixtureUiThread();
+        app.OutputNotificationOverride=(_,_)=>OnFixtureUiThread();app.ImageFeedbackOverride=(_,_)=>OnFixtureUiThread();
         return app;
     }
     private static void AppRecoveryOutcomes()
@@ -40,6 +41,8 @@ internal static partial class BackgroundTask6Tests
             if(mode=="save-fail"){outputRoot=Path.Combine(temp.Root,"blocked");File.WriteAllText(outputRoot,"blocked");}
             var output=new ImageOutputService(outputRoot,true,OutputArtifactKind.LongCapture,clipboard:_=>{OnFixtureUiThread();copies++;if(mode=="copy-fail")throw new IOException("copy");});
             BackgroundTask3LifetimeTests.Set(app,"_longCaptureOutputService",output);
+            var notices = new List<Forms.ToolTipIcon>();
+            app.OutputNotificationOverride = (_, icon) => notices.Add(icon);
             if(mode=="status-fail")app.RecoveryMarkDeliveredOverride=_=>throw new IOException("status");
             if(mode=="snapshot")presentation.OnConfirm=()=>
             {
@@ -47,6 +50,12 @@ internal static partial class BackgroundTask6Tests
                 BackgroundTask3LifetimeTests.Set(app,"_longCaptureOutputService",new ImageOutputService(Path.Combine(temp.Root,"different"),false));
             };
             var result=Complete(app.RecoverLongCaptureAsync(directory));
+            Check(notices.SequenceEqual(mode switch
+            {
+                "save-fail" => [Forms.ToolTipIcon.Warning],
+                "preview-fail" => [Forms.ToolTipIcon.Info],
+                _ => [],
+            }), "Recovery duplicated its result status or displayed routine bookkeeping as a warning.");
             Check(before.All(p=>File.Exists(p.Key)),"Recovery removed its original pieces.");
             if(mode is "cancel" or "save-fail")
             {
@@ -99,16 +108,28 @@ internal static partial class BackgroundTask6Tests
     }
     private static void ActualQuickCaptureOutcomes()
     {
-        foreach(var mode in new[]{"copy","decode","diagnostic","feedback","off","save"})
+        foreach(var mode in new[]{"copy","decode","persistence","receipt","diagnostic","feedback","off","save"})
         {
-            using var temp=new Temp();var app=NewOutputApp(temp.Root,mode!="off");var settings=BackgroundTask3LifetimeTests.Field<AppSettings>(app,"_settings");var calls=0;var warnings=0;
+            using var temp=new Temp();var app=NewOutputApp(temp.Root,mode!="off");var settings=BackgroundTask3LifetimeTests.Field<AppSettings>(app,"_settings");var calls=0;
+            using var trayIcon = new Forms.NotifyIcon();
+            BackgroundTask3LifetimeTests.Set(app, "_trayIcon", trayIcon);
+            var notices = new List<Forms.ToolTipIcon>();
             var root=settings.ScreenshotDirectory;
             if(mode=="save"){root=Path.Combine(temp.Root,"blocked");File.WriteAllText(root,"blocked");}
-            var output=new ImageOutputService(root,mode!="off",clipboard:source=>{OnFixtureUiThread();calls++;Check(source.IsFrozen&&source.PixelWidth==24,"Copy source lost dimensions/freeze.");if(mode=="copy")throw new IOException("copy");});
+            var output = new ImageOutputService(root, mode != "off", clipboard: source =>
+            {
+                OnFixtureUiThread();
+                calls++;
+                Check(source.IsFrozen && source.PixelWidth == 24, "Copy source lost dimensions/freeze.");
+                if (mode == "copy") throw new IOException("copy");
+                if (mode == "persistence") throw new ClipboardPersistenceException(new IOException("flush"));
+            });
             if(mode=="decode")output.ClipboardPreparationOverride=_=>throw new IOException("decode");
+            if (mode == "receipt") output.CompletedOutputs = new() { BeforeReceiptWrite = _ => throw new IOException("receipt") };
             if(mode=="diagnostic")output.SavedDiagnosticOverride=(_,_,_)=>throw new IOException("readback");
-            BackgroundTask3LifetimeTests.Set(app,"_outputService",output);app.OutputWarningOverride=_=>warnings++;
-            if(mode=="feedback")app.ImageFeedbackOverride=(_,_)=>throw new IOException("feedback");
+            BackgroundTask3LifetimeTests.Set(app,"_outputService",output);app.OutputNotificationOverride=(_, icon)=>notices.Add(icon);
+            var feedbackAttempts = 0;
+            if (mode == "feedback") app.ImageFeedbackOverride = (_, _) => { feedbackAttempts++; throw new IOException("feedback"); };
             ImageDeliveryOutcome? observed=null;app.ImageDeliveryObserver=(d,_)=>observed=d;
             var held=new TaskCompletionSource<CapturedFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
             var task=app.RunQuickCaptureAsync(()=>held.Task,_=>[new(0,0,24,24)]);
@@ -117,13 +138,24 @@ internal static partial class BackgroundTask6Tests
             var bitmap=Pattern(24,24,0);ImageDeliveryOutcome? saved;
             try { held.SetResult(new(bitmap,new(0,0,24,24)));saved=Complete(task); }
             finally { if(!held.Task.IsCompleted)held.TrySetResult(new(bitmap,new(0,0,24,24)));Complete(task); }
-            if(mode=="save")Check(saved is null&&observed is null&&warnings>0,"Save failure was hidden.");
+            Check(notices.SequenceEqual(mode switch
+            {
+                "save" => [Forms.ToolTipIcon.Warning],
+                "copy" or "decode" => [Forms.ToolTipIcon.Info],
+                _ => [],
+            }), "Screenshot notification misrepresented the save or clipboard outcome.");
+            if(mode=="save")Check(saved is null&&observed is null,"Save failure was hidden.");
             else
             {
                 Check(saved is not null&&ReferenceEquals(observed,saved)&&saved.Path.StartsWith(settings.ScreenshotDirectory,StringComparison.OrdinalIgnoreCase),"Actual quick entry lost saved path or snapshot.");
                 using var image=new Bitmap(saved!.Path);AssertPattern(image,24,24);
                 Check(saved.ClipboardRequested==(mode!="off")&&saved.ClipboardCopied==(mode is not ("off" or "copy" or "decode")),"Actual quick copy outcome changed preferences.");
                 Check(calls==(mode is "off" or "decode"?0:1),"Copy policy changed.");
+                if (mode == "persistence") Check(saved.ClipboardState == ClipboardPublicationState.Published
+                    && trayIcon.Text.Contains(AppInterfaceLanguage.Text(settings.InterfaceLanguage, "退出后的保留未确认", "persistence unconfirmed")),
+                    "The tray did not report a published clipboard with unconfirmed persistence.");
+                if (mode == "receipt") Check(saved.DiagnosticFailure == "completed-output-receipt-unavailable", "The committed image lost its receipt diagnostic.");
+                if (mode == "feedback") Check(feedbackAttempts == 1, "The feedback failure fixture did not run.");
                 if(mode=="diagnostic")
                 {
                     // The same save path's diagnostic boundary uses actual PNG bytes below.
@@ -162,16 +194,56 @@ internal static partial class BackgroundTask6Tests
             finally{held.TrySetResult(false);PumpUntil(()=>!BackgroundTask3LifetimeTests.Field<bool>(overlay,"_captureDeliveryPending"));overlay.Close();}
         }
     }
+
+    private static void RejectedLongCaptureKeepsSelectionReady()
+    {
+        var application = System.Windows.Application.Current ?? new System.Windows.Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        application.Resources["AppFont"] = new System.Windows.Media.FontFamily("Segoe UI, Microsoft YaHei UI");
+        using var temp = new Temp();
+        var app = NewOutputApp(temp.Root);
+        BackgroundTask3LifetimeTests.Set(app, "_longCaptureRecoveryBusy", true);
+        var frame = new CapturedFrame(Pattern(24, 24, 0), new Rectangle(-24, -12, 24, 24));
+        var overlay = new SelectionOverlayWindow(frame, new PixelRect(3.8, 4.6, 10.4, 12.2),
+            clipboardTextSink: new FakeText(), windowCandidateSource: new FakeCandidates(), uiElementCandidateSource: new FakeElements());
+        var requests = new List<LongCaptureRequest>();
+        overlay.LongCaptureRequested += (sender, request) =>
+        {
+            requests.Add(request);
+            BackgroundTask3LifetimeTests.Invoke(app, "HandleLongCaptureRequested", sender!, request);
+        };
+        try
+        {
+            BackgroundTask3LifetimeTests.Invoke(overlay, "StartLongCapture", ScrollCaptureMode.Manual);
+            Check(!BackgroundTask3LifetimeTests.Field<bool>(overlay, "_longCaptureActive") && !overlay.LifetimeToken.IsCancellationRequested,
+                "Rejecting a busy long capture left the underlying overlay in capture mode or closed it.");
+            BackgroundTask3LifetimeTests.Invoke(overlay, "StartLongCapture", ScrollCaptureMode.Automatic);
+            var region = new Rectangle(-21, -8, 12, 13);
+            Check(requests.SequenceEqual([new LongCaptureRequest(region, ScrollCaptureMode.Manual), new LongCaptureRequest(region, ScrollCaptureMode.Automatic)]),
+                "Retrying the selection changed modes or lost the outer physical pixels of a fractional selection.");
+        }
+        finally { overlay.Close(); }
+    }
+
     private static void ActualRegionDelivery()
     {
         var application=System.Windows.Application.Current??new System.Windows.Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
         application.Resources["AppFont"]=new System.Windows.Media.FontFamily("Segoe UI, Microsoft YaHei UI");
-        foreach(var failSave in new[]{false,true})
+        foreach (var mode in new[] { "copy-failed", "persistence-unconfirmed", "save-failed" })
         {
             using var temp=new Temp();var app=NewOutputApp(temp.Root);var settings=BackgroundTask3LifetimeTests.Field<AppSettings>(app,"_settings");var copies=0;
+            var failSave = mode == "save-failed";
             var root=settings.ScreenshotDirectory;
             if(failSave){root=Path.Combine(temp.Root,"blocked");File.WriteAllText(root,"blocked");}
-            BackgroundTask3LifetimeTests.Set(app,"_outputService",new ImageOutputService(root,true,clipboard:_=>{OnFixtureUiThread();copies++;throw new IOException("copy");}));
+            var notices = new List<Forms.ToolTipIcon>();
+            app.OutputNotificationOverride = (_, icon) => notices.Add(icon);
+            var output = new ImageOutputService(root, true, clipboard: _ =>
+            {
+                OnFixtureUiThread();
+                copies++;
+                if (mode == "persistence-unconfirmed") throw new ClipboardPersistenceException(new IOException("flush"));
+                throw new IOException("copy");
+            });
+            BackgroundTask3LifetimeTests.Set(app, "_outputService", output);
             var overlay=new SelectionOverlayWindow(new CapturedFrame(Pattern(24,24,0),new(0,0,24,24)),new PixelRect(0,0,24,24),clipboardTextSink:new FakeText(),windowCandidateSource:new FakeCandidates(),uiElementCandidateSource:new FakeElements());
             var closed=false;overlay.Closed+=(_,_)=>closed=true;
             overlay.CaptureDeliverySnapshotFactory=() => (Func<Bitmap,Task<bool>>)BackgroundTask3LifetimeTests.Invoke(app,"CreateConfirmedCaptureDeliverySnapshot",overlay)!;
@@ -182,6 +254,8 @@ internal static partial class BackgroundTask6Tests
                 BackgroundTask3LifetimeTests.Set(app,"_settings",settings with{CopyToClipboard=false});
                 PumpUntil(()=>!BackgroundTask3LifetimeTests.Field<bool>(overlay,"_captureDeliveryPending"));
                 Check(closed==!failSave&&copies==(failSave?0:1),"Actual region entry closed failed edits or mistook copy failure for save failure.");
+                Check(notices.SequenceEqual(mode == "copy-failed" ? [Forms.ToolTipIcon.Info] : []),
+                    "Region capture duplicated its inline save failure or warned about a published clipboard.");
                 if(!failSave)
                 {
                     var saved=Directory.EnumerateFiles(settings.ScreenshotDirectory,"*.png",SearchOption.AllDirectories).Single();
@@ -193,15 +267,16 @@ internal static partial class BackgroundTask6Tests
     }
     private static void ActualAppCostFailureKeepsText()
     {
-        using var temp=new Temp();var app=NewOutputApp(temp.Root);var machine=new Machine();var warnings=0;
+        using var temp=new Temp();var app=NewOutputApp(temp.Root);var machine=new Machine();var notices=0;var failures=0;
         BackgroundTask3LifetimeTests.Set(app,"_settings",BackgroundTask3LifetimeTests.Field<AppSettings>(app,"_settings") with{CredentialName="fixture",MachineTranslationFallbackEnabled=true});
         BackgroundTask3LifetimeTests.Set(app,"_translationServices",new TranslationRuntimeServices(()=>new Provider(),()=>throw new Exception("No OCR")));
         BackgroundTask3LifetimeTests.Set(app,"_machineTranslationProvider",machine);
         var blocked=Path.Combine(temp.Root,"blocked");File.WriteAllText(blocked,"blocked");
-        BackgroundTask3LifetimeTests.Set(app,"_deepSeekCostLedger",new DeepSeekCostLedger(Path.Combine(blocked,"cost.json")));app.OutputWarningOverride=_=>warnings++;
+        BackgroundTask3LifetimeTests.Set(app,"_deepSeekCostLedger",new DeepSeekCostLedger(Path.Combine(blocked,"cost.json")));app.OutputNotificationOverride=(_,_)=>notices++;
+        using var trace = TranslationPipelineTrace.Push((kind, _) => { if (kind == "cost_accounting_unavailable") failures++; });
         var request=new TranslationRequest("en","zh-CN","Hello");
         var task=(Task<TranslationResult>)BackgroundTask3LifetimeTests.Invoke(app,"TranslateUsingRouteAsync",request,TranslationRouteKind.DeepSeekFlash,CancellationToken.None)!;
-        var result=Complete(task);Check(result is{IsSuccess:true,Text:"你好"}&&machine.Calls==0&&warnings==1,"Actual App ledger callback lost text or triggered fallback.");
+        var result=Complete(task);Check(result is{IsSuccess:true,Text:"你好"}&&machine.Calls==0&&failures==1&&notices==0,"Ledger failure must stay diagnostic and preserve the translation.");
     }
     private static T Complete<T>(Task<T> task){Complete((Task)task);return task.GetAwaiter().GetResult();}
     private static void Complete(Task task){PumpUntil(()=>task.IsCompleted);task.GetAwaiter().GetResult();}

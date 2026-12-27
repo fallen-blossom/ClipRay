@@ -1,3 +1,4 @@
 # Keep upstream license documents byte-for-byte, including publisher whitespace.
 LICENSE -text
 licenses/** -text whitespace=-blank-at-eol,-blank-at-eof
+src/ClipRay.App/Translation/Upstream/Umi/LICENSE.txt -text whitespace=-blank-at-eol,-blank-at-eof

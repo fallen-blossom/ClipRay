@@ -32,6 +32,8 @@ if ($FailureSentinel) {
 if (-not (Test-Path -LiteralPath $coreAssembly -PathType Leaf)) { throw 'Build Core.Tests first.' }
 # Each stage keeps its actual runner/context in a separate process. Never invoke App.Tests without a selector.
 $priorJunctionFixture = $env:CLIPRAY_TASK6_JUNCTION_FIXTURE
+$failures = [System.Collections.Generic.List[string]]::new()
+$firstFailure = 0
 Push-Location -LiteralPath $workspace
 try {
     foreach ($stage in 1..9) {
@@ -53,14 +55,33 @@ try {
             # The actual reparse test removes only its link. Retain target bytes for test evidence.
         }
         & $DotNet $appAssembly "--background-task-$stage-tests"
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($LASTEXITCODE -ne 0) {
+            if ($firstFailure -eq 0) { $firstFailure = $LASTEXITCODE }
+            $failures.Add("task-$stage ($LASTEXITCODE)")
+        }
         if ($stage -eq 7) {
             & $DotNet $appAssembly --background-task-7-revision-tests
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) {
+                if ($firstFailure -eq 0) { $firstFailure = $LASTEXITCODE }
+                $failures.Add("task-7-revision ($LASTEXITCODE)")
+            }
+        }
+    }
+    # Explicitly injected clipboard/Explorer destinations and hidden windows only.
+    foreach ($check in 'settings-experience', 'delivery-phase', 'media-clipboard-recovery', 'machine-default') {
+        & $DotNet $appAssembly "--$check-tests"
+        if ($LASTEXITCODE -ne 0) {
+            if ($firstFailure -eq 0) { $firstFailure = $LASTEXITCODE }
+            $failures.Add("$check ($LASTEXITCODE)")
         }
     }
     & $DotNet $coreAssembly
-    exit $LASTEXITCODE
+    if ($LASTEXITCODE -ne 0) {
+        if ($firstFailure -eq 0) { $firstFailure = $LASTEXITCODE }
+        $failures.Add("core ($LASTEXITCODE)")
+    }
+    if ($failures.Count -gt 0) { Write-Warning ("Failed background checks: " + ($failures -join ', ')) }
+    exit $firstFailure
 }
 finally {
     $env:CLIPRAY_TASK6_JUNCTION_FIXTURE = $priorJunctionFixture

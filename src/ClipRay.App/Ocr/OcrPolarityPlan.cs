@@ -28,8 +28,11 @@ public static class OcrPolarityPlan
     public static Bitmap CreatePreparedBitmap(Bitmap source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        if (!ShouldInvert(source)) return new Bitmap(source);
+        return ShouldInvert(source) ? Invert(source) : new Bitmap(source);
+    }
 
+    internal static Bitmap Invert(Bitmap source)
+    {
         var prepared = new Bitmap(source.Width, source.Height, PixelFormat.Format24bppRgb);
         using var graphics = Graphics.FromImage(prepared);
         using var attributes = new ImageAttributes();

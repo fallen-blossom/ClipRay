@@ -15,6 +15,9 @@ public sealed class LiveTranslationRequestCache(
     private readonly Dictionary<CacheKey,CachedValue> _results = [];
     private readonly Queue<CacheKey> _order = [];
     private readonly Dictionary<CacheKey,FailureEntry> _failures = [];
+    // Carry a failed semantic check to the next eligible frame without
+    // stalling successful siblings or changing their cache identities.
+    private readonly HashSet<CacheKey> _echoes = [];
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
 
     public async Task<TranslationBatchOutcome> TranslateAsync(TranslationRouteKind route,
@@ -34,7 +37,8 @@ public sealed class LiveTranslationRequestCache(
             .GroupBy(static pair=>pair.Second)
             .Where(group=>!cached.ContainsKey(group.Key))
             .Select(static group=>group.First()).ToArray();
-        var missingRequests=missing.Select(static pair=>pair.First).ToArray();
+        var missingRequests = missing.Select(pair => _echoes.Contains(pair.Second)
+            ? DeepSeekTranslationProvider.CorrectEcho(pair.First) : pair.First).ToArray();
         Report(new("cache_plan", requests.Count, hitIndices, missing.Length));
         var outcome=missing.Length==0 ? new TranslationBatchOutcome([],new(route,0,0,0))
             : await translate(route,missingRequests,token).ConfigureAwait(false);
@@ -60,6 +64,13 @@ public sealed class LiveTranslationRequestCache(
             var key=missing[i].Second;
             var value=new CachedValue(translated[i],missingRequests[i].OcrText);
             current.Add(key,value);
+            if (route is TranslationRouteKind.DeepSeekFlash or TranslationRouteKind.DeepSeekPro
+                && VisualSourceRemainder.NeedsCorrection(translated[i]))
+            {
+                if (_echoes.Count >= 512) _echoes.Remove(_echoes.First());
+                _echoes.Add(key);
+            }
+            else if (translated[i].IsSuccess) _echoes.Remove(key);
             if(translated[i].IsSuccess)
             {
                 _results[key]=value; _order.Enqueue(key);

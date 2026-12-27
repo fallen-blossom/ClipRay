@@ -32,6 +32,7 @@ public partial class App : System.Windows.Application
     private SettingsApplyCoordinator? _settingsApplyCoordinator;
     private AppSettings? _settings;
     private string? _settingsLoadWarning;
+    private string? _settingsCleanupRepairWarning;
     private ImageOutputService? _outputService;
     private ImageOutputService? _longCaptureOutputService;
     private ApplicationPathSet? _paths;
@@ -48,7 +49,7 @@ public partial class App : System.Windows.Application
     private SettingsWindow? _settingsWindow;
     private TranslationWindow? _translationWindow;
     private LiveTranslationSession? _liveTranslationSession;
-    private CancellationTokenSource? _liveTranslationStartup;
+    private LiveTranslationOperation? _liveTranslationStartup;
     private LiveTranslationEscapeListener? _liveTranslationEscape;
     private LiveTranslationOverlayWindow? _liveTranslationOverlay;
     private LiveTranslationStopControlWindow? _liveTranslationStopControl;
@@ -116,8 +117,16 @@ public partial class App : System.Windows.Application
 
     private async Task<OcrRecognitionResult> RecognizeVisualAsync(Bitmap bitmap, CancellationToken token)
     {
+        var started = Stopwatch.GetTimestamp();
         await _ocrGate.WaitAsync(token).ConfigureAwait(false);
-        try { return await _translationServices.Ocr.RecognizeAsync(bitmap, token).ConfigureAwait(false); }
+        try
+        {
+            var wait = Stopwatch.GetElapsedTime(started);
+            var result = await _translationServices.Ocr.RecognizeAsync(bitmap, token).ConfigureAwait(false);
+            return result.Timing is { } timing
+                ? result with { Timing = timing with { QueueMilliseconds = timing.QueueMilliseconds + (long)wait.TotalMilliseconds } }
+                : result;
+        }
         finally { _ocrGate.Release(); }
     }
 
@@ -264,14 +273,11 @@ public partial class App : System.Windows.Application
         loadResult = StartupSettingsReconciliation.Apply(loadResult, startupEnabled,
             _credentialVault.MigrateSelectedDeepSeekCredential, _settingsStore.Save);
         var cleanupScheduleRegistration = new WindowsCleanupScheduleRegistration();
-        var cleanupRepairWarning = ExternalSettingsReconciler.RepairCleanupSchedule(
+        _settingsCleanupRepairWarning = ExternalSettingsReconciler.RepairCleanupSchedule(
             loadResult.Settings,
             cleanupScheduleRegistration,
             executablePath);
-        _settingsLoadWarning = string.Join(
-            " ",
-            new[] { loadResult.Warning, cleanupRepairWarning }.Where(static warning => !string.IsNullOrWhiteSpace(warning)));
-        if (string.IsNullOrWhiteSpace(_settingsLoadWarning)) _settingsLoadWarning = null;
+        _settingsLoadWarning = loadResult.Warning;
         PrepareOutputDirectories(loadResult.Settings);
         _settingsApplyCoordinator = new SettingsApplyCoordinator(
             _settingsStore,
@@ -327,6 +333,10 @@ public partial class App : System.Windows.Application
         RegisterHotkeys();
         _ = WarmStartupOcrAsync();
         StartCliServer();
+        // Process pending activations/input first. A user who opens selection
+        // immediately already incurs the one-time WPF setup on that path.
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,
+            new Action(PrepareCaptureUiWhenIdle));
 
 #if DEBUG
         if (e.Args.Contains("--settings-preview", StringComparer.OrdinalIgnoreCase))
@@ -416,7 +426,9 @@ public partial class App : System.Windows.Application
             Dispatcher.BeginInvoke(() => HandleActivation(command));
         _singleInstance.InstallExitRequested = request => Dispatcher.InvokeAsync(() =>
             InstallExitProtocol.HandleAsync(request, InstallExitProtocol.Current(),
-                () => RequestManagedShutdownAsync(finalShutdown: () => { }))).Task.Unwrap();
+                () => _overlay is not null || Volatile.Read(ref _openingRegion) is not null
+                    ? Task.FromResult(false)
+                    : RequestManagedShutdownAsync(finalShutdown: () => { }))).Task.Unwrap();
         _singleInstance.InstallExitResponseCompleted += () => Dispatcher.BeginInvoke(() => Shutdown());
         var result = _singleInstance.Start(AppActivationPolicy.ForwardedCommand(arguments));
         if (result == SingleInstanceStartResult.Primary) return true;
@@ -818,7 +830,7 @@ public partial class App : System.Windows.Application
                 result.FailedPathCount == 0,
                 result.DeletedFileCount,
                 result.SkippedPathCount,
-                result.FailedPathCount) { Items = result.Items });
+                result.FailedPathCount) { Items = result.Items, RecycledDirectoryCount = result.DeletedDirectoryCount });
             return result.FailedPathCount == 0 ? 0 : 2;
         }
         catch
@@ -1080,9 +1092,12 @@ public partial class App : System.Windows.Application
     private void CreateTrayIcon()
     {
         var menu = CreateTrayMenu();
-        _applicationIcon = ApplicationIconLoader.LoadOrDefault(Path.Combine(AppContext.BaseDirectory, "Assets", "ClipRay-v2.ico"));
+        _applicationIcon = ApplicationIconLoader.LoadTrayOrDefault(Path.Combine(AppContext.BaseDirectory, "Assets", "ClipRay-v2.ico"));
         _trayIcon = new Forms.NotifyIcon { Icon = _applicationIcon, Text = "ClipRay 截光", ContextMenuStrip = menu, Visible = true };
-        _trayIcon.DoubleClick += (_, _) => StartInteractiveCapture();
+        _trayIcon.MouseClick += (_, e) =>
+        {
+            if (e.Button == Forms.MouseButtons.Left && _overlay is null) StartInteractiveCapture();
+        };
     }
 
     internal Forms.ContextMenuStrip CreateTrayMenu()
@@ -1117,26 +1132,51 @@ public partial class App : System.Windows.Application
         var recentCaptures = new Forms.ToolStripMenuItem("最近截取");
         var recentLoadVersion = 0;
         var recentCopyVersion = 0;
-        recentCaptures.DropDownClosed += (_, _) => recentLoadVersion++;
+        CancellationTokenSource? recentLoad = null;
+        RecentCaptureService? recentService = null;
+        AppSettings? recentSettings = null;
+        void CancelRecentLoad()
+        {
+            ++recentLoadVersion;
+            recentLoad?.Cancel();
+        }
+        recentCaptures.DropDownClosed += (_, _) => CancelRecentLoad();
+        recentCaptures.Disposed += (_, _) => CancelRecentLoad();
         recentCaptures.DropDownItems.Add(AppUi("打开后加载", "Open to load")).Enabled = false;
         recentCaptures.DropDownOpening += async (_, _) =>
         {
+            recentLoad?.Cancel();
+            using var load = new CancellationTokenSource();
+            recentLoad = load;
             var loadVersion = ++recentLoadVersion;
             var settingsForLoad = _settings!;
             recentCaptures.DropDownItems.Clear();
             recentCaptures.DropDownItems.Add(AppUi("正在加载…", "Loading…")).Enabled = false;
-            var service = new RecentCaptureService(settingsForLoad);
+            if (!ReferenceEquals(settingsForLoad, recentSettings))
+            {
+                recentSettings = settingsForLoad;
+                recentService = new RecentCaptureService(settingsForLoad);
+            }
+            var service = recentService!;
             try
             {
-                var items = await Task.Run(() => service.GetRecent());
+                var items = await Task.Run(() => service.GetRecent(20, load.Token), load.Token);
                 if (recentCaptures.IsDisposed || loadVersion != recentLoadVersion
                     || !ReferenceEquals(settingsForLoad, _settings)) return;
                 RecentCaptureTrayMenu.Populate(recentCaptures, items, settingsForLoad.InterfaceLanguage,
                     async item =>
                     {
                         if (!CanDeliverImageOutput) return;
-                        var result = await Task.Run(() => SavedCaptureFileLocator.TrySelect(item.Path));
-                        if (_trayIcon is null || !CanDeliverImageOutput) return;
+                        var result = await SavedCaptureTarget.FromRecent(item).LocateAsync(CancellationToken.None);
+                        if (_trayIcon is null || !CanDeliverImageOutput || result == SavedCaptureLocationResult.Superseded) return;
+                        if (result == SavedCaptureLocationResult.SelectionUnconfirmed)
+                        {
+                            SetTrayTooltip(AppUi("ClipRay | 未确认文件已选中", "ClipRay | Selection unconfirmed"));
+                            _trayIcon.ShowBalloonTip(3000, AppUi("请核对文件选择", "Check the file selection"),
+                                AppUi("未能确认文件已选中，可从最近截取复制文件路径。",
+                                    "Selection could not be verified. Use Copy file path in Recent captures."), Forms.ToolTipIcon.Warning);
+                            return;
+                        }
                         var selected = result == SavedCaptureLocationResult.Selected;
                         SetTrayTooltip(selected
                             ? AppUi("ClipRay | 已在文件管理器中定位", "ClipRay | Selected in File Explorer")
@@ -1150,10 +1190,16 @@ public partial class App : System.Windows.Application
                     async item =>
                     {
                         var copyVersion = ++recentCopyVersion;
+                        bool IsCurrentCopy() => copyVersion == recentCopyVersion && _trayIcon is not null
+                            && CanDeliverImageOutput && ReferenceEquals(settingsForLoad, _settings);
                         SetTrayTooltip(AppUi("ClipRay | 正在准备复制", "ClipRay | Preparing capture copy"));
-                        var prepared = await Task.Run(() => service.TryPrepareCopy(item, out var payload) ? payload : null);
-                        if (copyVersion != recentCopyVersion || _trayIcon is null || !CanDeliverImageOutput) return;
-                        var copyOutcome = prepared is null ? null : await Dispatcher.InvokeAsync(() => service.PublishCopyWithOutcome(prepared));
+                        var target = SavedCaptureTarget.FromRecent(item);
+                        var prepared = await Task.Run(() => target.IsCurrent && service.TryPrepareCopy(item, out var payload)
+                            && target.IsCurrent ? payload : null);
+                        if (!IsCurrentCopy()) return;
+                        var copyOutcome = prepared is null ? null : await Dispatcher.InvokeAsync(() =>
+                            IsCurrentCopy() ? service.PublishCopyWithOutcome(prepared) : null);
+                        if (!IsCurrentCopy()) return;
                         var copied = copyOutcome?.Copied == true;
                         var persistenceUnconfirmed = copied && copyOutcome?.PersistenceConfirmed != true;
                         SetTrayTooltip(persistenceUnconfirmed
@@ -1162,6 +1208,19 @@ public partial class App : System.Windows.Application
                                 copied ? "ClipRay | Copied again" : "ClipRay | File unavailable or clipboard busy"));
                         if (!copied) _trayIcon?.ShowBalloonTip(3000, AppUi("未能复制", "Copy failed"),
                             AppUi("文件可能已移动或清理，也可能是剪贴板暂忙。", "The file may have moved or been cleaned, or the clipboard is busy."), Forms.ToolTipIcon.Warning);
+                    },
+                    item =>
+                    {
+                        if (!CanDeliverImageOutput || _trayIcon is null || !ReferenceEquals(settingsForLoad, _settings)) return;
+                        ++recentCopyVersion;
+                        var result = SavedCaptureTarget.FromRecent(item).CopyPath();
+                        var copied = result == TextCopyResult.Copied;
+                        SetTrayTooltip(copied
+                            ? AppUi("ClipRay | 已复制文件路径", "ClipRay | File path copied")
+                            : AppUi("ClipRay | 未能复制文件路径", "ClipRay | Could not copy file path"));
+                        if (!copied) _trayIcon.ShowBalloonTip(3000, AppUi("未能复制文件路径", "Could not copy file path"),
+                            AppUi("文件可能已移动或更新，也可能是剪贴板暂忙。请重新打开最近截取后重试。",
+                                "The file changed or the clipboard is busy. Reopen Recent captures and retry."), Forms.ToolTipIcon.Warning);
                     });
             }
             catch
@@ -1170,12 +1229,17 @@ public partial class App : System.Windows.Application
                 recentCaptures.DropDownItems.Clear();
                 recentCaptures.DropDownItems.Add(AppUi("暂时无法读取，请重试", "Cannot read captures; retry")).Enabled = false;
             }
+            finally
+            {
+                if (ReferenceEquals(recentLoad, load)) recentLoad = null;
+            }
         };
         menu.Items.Add(recentCaptures);
         _stopLiveTranslationMenuItem = new Forms.ToolStripMenuItem("停止实时翻译", null, (_, _) => StopLiveTranslation()) { Enabled = false };
         menu.Items.Add(_stopLiveTranslationMenuItem);
         _stopRecordingMenuItem = new Forms.ToolStripMenuItem("停止录屏", null, (_, _) => StopRecording()) { Enabled = false };
         menu.Items.Add(_stopRecordingMenuItem);
+        AddRemoteCaptureActions(menu, _stopRecordingMenuItem);
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("退出 ClipRay", null, async (_, _) => await RequestManagedShutdownAsync());
 
@@ -1189,7 +1253,18 @@ public partial class App : System.Windows.Application
         if (_hotkeyRegistration is null)
         {
             _hotkeyHost = (HotkeyHostFactory ?? (() => new HotkeyHost()))();
-            _hotkeyRegistration = new(_hotkeyHost);
+            IGlobalHotkeyHost? captureHost = null;
+            if (HotkeyHostFactory is null)
+            {
+                try
+                {
+                    var listener = new RegionHotkeyHost();
+                    captureHost = listener;
+                    _regionFrames = new RegionFrameReserve(listener.OwnerDispatcher);
+                }
+                catch (Exception ex) { Debug.WriteLine($"Region listener unavailable: {ex.GetType().Name}"); }
+            }
+            _hotkeyRegistration = new(_hotkeyHost, captureHost);
         }
         var desired = new List<HotkeyRegistrationRequest>();
         void Add(string id, string label, GlobalHotkey primary, GlobalHotkey? secondary, Action action)
@@ -1197,7 +1272,8 @@ public partial class App : System.Windows.Application
             desired.Add(new(id + ".primary", label, primary, action));
             if (secondary is not null) desired.Add(new(id + ".secondary", label, secondary, action));
         }
-        Add("region", AppUi("区域截图", "Capture region"), _settings!.RegionCaptureHotkey, _settings.RegionCaptureSecondaryHotkey, () => StartInteractiveCapture());
+        Add("region", AppUi("区域截图", "Capture region"), _settings!.RegionCaptureHotkey, _settings.RegionCaptureSecondaryHotkey,
+            OnRegionShortcut);
         Add("screen", AppUi("全屏截图", "Capture screen"), _settings.CurrentScreenHotkey, _settings.CurrentScreenSecondaryHotkey, () => _ = RunCurrentMonitorCaptureAsync());
         Add("taskbar", AppUi("含任务栏截图", "Capture with taskbar"), _settings.TaskbarFreeCurrentScreenHotkey, _settings.TaskbarFreeCurrentScreenSecondaryHotkey, () => _ = RunCurrentMonitorCaptureIncludingTaskbarAsync());
         Add("desktop", AppUi("全部屏幕", "Capture all screens"), _settings.VirtualDesktopHotkey, _settings.VirtualDesktopSecondaryHotkey, () => RunCapture(_captureService.CaptureVirtualDesktop, AllMonitorBounds));
@@ -1214,7 +1290,7 @@ public partial class App : System.Windows.Application
         }
         else
         {
-            SetTrayTooltip(AppUi("ClipRay | 快捷键就绪", "ClipRay | Shortcuts ready"));
+            SetTrayTooltip(AppUi("ClipRay | 左键单击截图 · 快捷键就绪", "ClipRay | Left-click to capture · Shortcuts ready"));
         }
     }
 
@@ -1222,12 +1298,30 @@ public partial class App : System.Windows.Application
     {
         if (_hotkeyRegistration is not null) _hotkeyRegistration.Dispose();
         else _hotkeyHost?.Dispose();
-        _hotkeyRegistration = null; _hotkeyHost = null;
+        _hotkeyRegistration = null; _hotkeyHost = null; _regionFrames = null;
     }
 
-    private void StartInteractiveCapture(OverlayLaunchMode launchMode = OverlayLaunchMode.Capture)
+    private bool _captureUiInitialized;
+
+    private void PrepareCaptureUiWhenIdle()
     {
-        if (!CanDeliverImageOutput) return;
+        if (_captureUiInitialized || _settings is null || !CanDeliverImageOutput || Volatile.Read(ref _openingRegion) is not null
+            || Dispatcher.HasShutdownStarted || Windows.Count != 0 || MainWindow is not null) return;
+        try
+        {
+            SelectionOverlayWindow.PrepareResources(_settings);
+            _captureUiInitialized = true;
+        }
+        catch (Exception ex)
+        {
+            // The real capture still has its usual error handling and retry.
+            Debug.WriteLine($"Capture UI preparation skipped: {ex.GetType().Name}");
+        }
+    }
+
+    private void StartInteractiveCapture(OverlayLaunchMode launchMode = OverlayLaunchMode.Capture, bool fromHotkey = false)
+    {
+        if (!CanDeliverImageOutput || Volatile.Read(ref _openingRegion) is not null) return;
         if (_longCaptureCancellation is not null && _overlay is null)
         {
             SetTrayTooltip(AppUi("ClipRay | 长截图正在保存，请稍候", "ClipRay | Scrolling capture is being saved"));
@@ -1242,24 +1336,12 @@ public partial class App : System.Windows.Application
         CapturedFrame? frame = null;
         try
         {
+            var timing = fromHotkey && _paths is not null
+                ? new RegionCaptureTiming(_paths.DiagnosticsRoot, _captureUiInitialized) : null;
             frame = _captureService.CaptureVirtualDesktop();
-            _overlay = new SelectionOverlayWindow(frame, interactionSettings: _settings, launchMode: launchMode);
+            timing?.Captured();
+            OpenSelectionEditor(frame, launchMode, timing);
             frame = null;
-            var captureOverlay = _overlay;
-            captureOverlay.CaptureDeliverySnapshotFactory = () => CreateConfirmedCaptureDeliverySnapshot(captureOverlay);
-            _overlay.TranslationRequested += HandleOverlayTranslationRequested;
-            _overlay.LiveTranslationRequested += (_, request) => Dispatcher.BeginInvoke(() => StartLiveTranslationRequest(request));
-            _overlay.TextExtractionRequested += HandleTextExtractionRequested;
-            _overlay.LongCaptureRequested += HandleLongCaptureRequested;
-            _overlay.LongCaptureStopRequested += (_, _) => _longCaptureCancellation?.Cancel();
-            _overlay.RecordingRequested += HandleRecordingRequested;
-            _overlay.Closed += (_, _) =>
-            {
-                _longCaptureCancellation?.Cancel();
-                _overlay = null;
-            };
-            _overlay.Show();
-            _overlay.Activate();
         }
         catch
         {
@@ -1267,7 +1349,7 @@ public partial class App : System.Windows.Application
             _overlay?.Close();
             _overlay = null;
             if (CanDeliverImageOutput)
-                OutputWarning(AppUi("截图未能启动，请重试；若持续失败，请检查屏幕捕获权限。",
+                ShowOutputNotification(AppUi("截图未能启动，请重试；若持续失败，请检查屏幕捕获权限。",
                     "Capture could not start. Retry; if this continues, check screen capture permissions."));
         }
     }
@@ -1291,9 +1373,11 @@ public partial class App : System.Windows.Application
             SetTrayTooltip(AppUi("ClipRay | 上一次长截图尚未结束", "ClipRay | The previous scrolling capture is still finishing"));
             return;
         }
-        _longCaptureCancellation = CancellationTokenSource.CreateLinkedTokenSource(overlay.LifetimeToken);
+        var overlayLifetime = overlay.LifetimeToken;
+        _longCaptureCancellation = CancellationTokenSource.CreateLinkedTokenSource(overlayLifetime);
         var cancellation = _longCaptureCancellation;
         var discard = false;
+        EventHandler? overlayStopRequested = null;
         var longCaptureSettings = _settings!;
         var longCaptureOutput = _longCaptureOutputService!;
         var tempRoot = _paths!.LongCaptureTempRoot;
@@ -1327,11 +1411,14 @@ public partial class App : System.Windows.Application
             interfaceLanguage: longCaptureSettings.InterfaceLanguage);
         void CompleteCapture(string origin)
         {
+            if (cancellation.IsCancellationRequested) return;
             _longCaptureControls?.SetEnding(false);
             longCaptureDiagnostics.RecordEvent("completion_trigger", new { Origin = origin });
             session.RequestCompletion();
             TryCancel(cancellation);
         }
+        overlayStopRequested = (_, _) => CompleteCapture("overlay");
+        overlay.LongCaptureStopRequested += overlayStopRequested;
         _longCaptureControls.StopRequested += (_, _) => CompleteCapture("control");
         _longCaptureControls.CancelRequested += (_, _) =>
         {
@@ -1350,8 +1437,15 @@ public partial class App : System.Windows.Application
         }
         var enterRegistered = _longCaptureHotkeyHost.TryRegister(GlobalHotkey.Parse("Enter"), () => CompleteCapture("Enter"));
         longCaptureDiagnostics.RecordEvent("hotkey_registration", new { Key = "Enter", Registered = enterRegistered });
-        _longCaptureControls.Show();
-        var placedOutside = _longCaptureControls.PlaceOutside(request.PhysicalPixelRegion);
+        var safeToShowControls = true;
+        if (_controlWindows.Count != 0)
+        {
+            // Protect the strip before placement when another capture is already running.
+            _ = new System.Windows.Interop.WindowInteropHelper(_longCaptureControls).EnsureHandle();
+            safeToShowControls = _longCaptureControls.AffinityApplied;
+        }
+        if (safeToShowControls) _longCaptureControls.Show();
+        var placedOutside = safeToShowControls && _longCaptureControls.PlaceOutside(request.PhysicalPixelRegion);
         longCaptureDiagnostics.RecordEvent("controls_ready", new { _longCaptureControls.AffinityApplied, PlacedOutside = placedOutside, WidthDip = _longCaptureControls.ActualWidth, HeightDip = _longCaptureControls.ActualHeight, EnterRegistered = enterRegistered });
         if (!ScrollCaptureControlReadiness.CanStart(_longCaptureControls.AffinityApplied, placedOutside))
         {
@@ -1370,6 +1464,7 @@ public partial class App : System.Windows.Application
             overlay.RestoreAfterLongCapture("无法安全放置长截图停止按钮，请缩小选区后重试。");
             return;
         }
+        WatchCaptureControls(_longCaptureControls, request.PhysicalPixelRegion, _longCaptureControls.AffinityApplied);
         session.PreviewChanged += (_, preview) =>
         {
             var source = BitmapSourceFactory.Create(preview.Bitmap);
@@ -1392,9 +1487,12 @@ public partial class App : System.Windows.Application
         ScrollCaptureProcessingWindow? processing = null;
         try
         {
-            if (discard || !CanDeliverImageOutput)
+            if (discard || overlayLifetime.IsCancellationRequested || result.StopReason == ScrollCaptureStopReason.Cancelled || !CanDeliverImageOutput)
             {
-                try { result.PreserveForRecovery(); } catch { }
+                if (result.AcceptedFrameCount > 0)
+                {
+                    try { result.PreserveForRecovery(); } catch { }
+                }
                 status = AppUi("已取消长截图", "Scrolling capture cancelled");
             }
             else if (result.AcceptedFrameCount > 0)
@@ -1411,10 +1509,12 @@ public partial class App : System.Windows.Application
                 processing.SetStage("正在保存 PNG 并准备复制…", "Saving PNG and preparing clipboard…");
                 var delivery = await longCaptureOutput.SaveWithDeliveryAsync(bitmap, longCaptureDiagnostics,()=>CanDeliverImageOutput);
                 savedPath = delivery.Path;
-                ReportImageDelivery(delivery,longCaptureSettings);
                 status = ScrollCaptureResultWindow.SavedStatus(longCaptureSettings.InterfaceLanguage, delivery.ClipboardRequested, delivery.ClipboardCopied, delivery.ClipboardPersistenceConfirmed);
                 try { result.CleanupAfterSuccessfulOutput(); }
-                catch { OutputWarning(AppUi("PNG 已保存，恢复片段清理未完成。", "PNG saved; recovery-piece cleanup incomplete.")); }
+                catch (Exception exception)
+                {
+                    longCaptureDiagnostics.RecordEvent("recovery_cleanup_unavailable", new { Type = exception.GetType().Name, exception.HResult });
+                }
                 processing.SetStage("正在准备结果预览…", "Preparing result preview…");
                 var resultPreview = await Task.Run(() => BitmapSourceFactory.Create(bitmap));
                 outputOwner.Dispose();
@@ -1442,9 +1542,7 @@ public partial class App : System.Windows.Application
             }
             else
             {
-                result.PreserveForRecovery();
-                status = AppUi($"未取得有效帧（{result.StopReason}），临时目录已保留",
-                    $"No valid frames ({result.StopReason}); temporary files were kept");
+                status = AppUi("未取得有效帧，可以重新开始长截图。", "No usable frames were captured. Start the scrolling capture again.");
             }
         }
         catch (Exception exception)
@@ -1452,8 +1550,7 @@ public partial class App : System.Windows.Application
             longCaptureDiagnostics.RecordFailure("output", exception);
             if (savedPath is not null)
             {
-                status = AppUi("PNG 已保存，结果窗口未能显示；可从最近截取再次复制。", "PNG saved; preview failed. Copy it again from Recent captures.");
-                if (CanDeliverImageOutput) _trayIcon?.ShowBalloonTip(4000, AppUi("长截图已保存", "Scrolling capture saved"), status, Forms.ToolTipIcon.Warning);
+                status = NotifyLongCapturePreviewUnavailable(longCaptureSettings.InterfaceLanguage);
             }
             else
             {
@@ -1491,6 +1588,10 @@ public partial class App : System.Windows.Application
             cancellation.Dispose();
             LongCaptureRunDiagnosticStore.TryWrite(_paths.DiagnosticsRoot, longCaptureDiagnostics);
             if (CanDeliverImageOutput && overlay.IsLoaded) overlay.RestoreAfterLongCapture(AppUi("长截图未能启动，请重试；诊断已记录。", "Scrolling capture failed to start; diagnostics were recorded."));
+        }
+        finally
+        {
+            if (overlayStopRequested is not null) overlay.LongCaptureStopRequested -= overlayStopRequested;
         }
     }
 
@@ -1744,7 +1845,7 @@ public partial class App : System.Windows.Application
             try
             {
                 var delivery = await output.SaveWithDeliveryAsync(bitmap, canPublish: () => CanDeliverImageOutput);
-                ReportImageDelivery(delivery, settings);
+                ReportScreenshotCopyFailure(delivery, settings);
                 return true;
             }
             catch
@@ -1768,19 +1869,25 @@ public partial class App : System.Windows.Application
             var startedUtc = DateTimeOffset.UtcNow;
             TranslationPipelineTelemetry? telemetry = null;
             TranslationPipelineStage? activeStage = null;
+            var translationRoute = ResolveTranslationRoute(capture.Route);
+            var isDeepSeek = translationRoute is TranslationRouteKind.DeepSeekFlash or TranslationRouteKind.DeepSeekPro;
+            var interfaceLanguage = _settings!.InterfaceLanguage;
+            string Text(string chinese, string english) => AppInterfaceLanguage.Text(interfaceLanguage, chinese, english);
+            var finished = false;
+            bool CanTryLocal() => isDeepSeek && HasLocalTranslationFiles(_settings!.LocalLmtModelPath);
             using var screenshotEvidence = ScreenshotTranslationEvidence.StartForRuntime(_paths!.DiagnosticsRoot, runId, startedUtc);
             using var screenshotEvidenceScope = screenshotEvidence?.Push();
             using var screenshotWireScope = screenshotEvidence is null ? null
                 : TranslationWireTrace.Push(screenshotEvidence.RecordWire);
             try
             {
-                var translationRoute = ResolveTranslationRoute(capture.Route);
-                if (translationRoute is TranslationRouteKind.DeepSeekFlash or TranslationRouteKind.DeepSeekPro
-                    && !_modelNetworkPolicy.IsCloudEnabled)
+                if (isDeepSeek && !_modelNetworkPolicy.IsCloudEnabled)
                 {
-                    overlay.TryShowTranslationStatus(capture.Version, AppInterfaceLanguage.Text(_settings!.InterfaceLanguage,
+                    overlay.TryCompleteTranslationAttempt(capture.Version, Text(
                         "本地模式已禁止云端请求；请先在设置中明确选择 DeepSeek，再使用云端翻译。",
-                        "Local mode blocks cloud requests. Select DeepSeek in settings before using cloud translation."));
+                        "Local mode blocks cloud requests. Select DeepSeek in settings before using cloud translation."),
+                        canRetry: true, allowLocalFallback: CanTryLocal());
+                    WriteTranslationRuntimeFailure(runId, startedUtc, capture, "local-mode-network-disabled");
                     screenshotEvidence?.RecordTerminalFailure("local-mode-network-disabled", "preflight");
                     screenshotEvidence?.RecordOverlayDecision(false, "local-mode-network-disabled", 0);
                     return;
@@ -1789,7 +1896,9 @@ public partial class App : System.Windows.Application
                 var translationSettings = services.Settings;
                 var orchestrator = new TranslationApplicationOrchestrator(RecognizeVisualAsync,
                     (route, requests, token) => TranslateVisualRequestsCoreAsync(route, requests, token, operationSnapshot: services));
-                var isDeepSeek = translationRoute is TranslationRouteKind.DeepSeekFlash or TranslationRouteKind.DeepSeekPro;
+                var previousOutcome = capture.Checkpoint is { } checkpoint
+                    && string.Equals(checkpoint.TargetLanguage, translationSettings.TranslationTargetLanguage, StringComparison.Ordinal)
+                    ? checkpoint.Outcome : null;
                 screenshotEvidence?.RecordContext(new
                 {
                     run_id = runId,
@@ -1801,6 +1910,7 @@ public partial class App : System.Windows.Application
                     capture.CaptureBounds,
                     route = translationRoute.ToString(),
                     target_language = translationSettings.TranslationTargetLanguage,
+                    checkpoint_regions = previousOutcome?.Regions.Count ?? 0,
                     source_width = capture.Bitmap.Width,
                     source_height = capture.Bitmap.Height
                 });
@@ -1817,16 +1927,19 @@ public partial class App : System.Windows.Application
                         screenshotEvidence?.Record("pipeline_stage_started", new { stage = stage.ToString() });
                         Dispatcher.BeginInvoke(() =>
                         {
-                            if (!_overlayTranslationOperations.IsCurrent(operation.Version)) return;
-                            var status = stage == TranslationPipelineStage.Ocr
-                                ? "正在识别图片文字（本地 PP-OCR）…"
-                                : translationRoute == TranslationRouteKind.Machine
-                                    ? "正在使用本地机翻；图片和 OCR 文本均不离开本机…"
-                                : isDeepSeek
-                                    ? $"正在请求 {TranslationRouteCatalog.Get(translationRoute).ShortName} 翻译 → {translationSettings.TranslationTargetLanguage}…"
-                                    : services.Local?.HasActiveSession == true
-                                        ? "正在使用已加载的本地模型翻译…"
-                                        : "正在加载本地模型；首次加载或卸载后重新加载可能需要较长时间…";
+                            if (finished || !_overlayTranslationOperations.IsCurrent(operation.Version)) return;
+                            var status = stage switch
+                            {
+                                TranslationPipelineStage.Ocr => Text("正在识别图片文字…", "Recognizing text on this device…"),
+                                TranslationPipelineStage.Scope => Text("文字识别完成，正在整理段落和样式…", "Text recognized. Grouping paragraphs and styles…"),
+                                TranslationPipelineStage.Layout => Text("正在排版译文…", "Laying out translated text…"),
+                                _ when translationRoute == TranslationRouteKind.Machine =>
+                                    Text("正在使用本地机翻…", "Translating with the local machine engine…"),
+                                _ when isDeepSeek => Text("正在请求 DeepSeek 翻译…", "Requesting a translation from DeepSeek…"),
+                                _ when services.Local?.HasActiveSession == true =>
+                                    Text("正在使用本地模型翻译…", "Translating with the local model…"),
+                                _ => Text("正在加载本地模型，首次加载可能稍久…", "Loading the local model. First load may take a little longer…"),
+                            };
                             overlay.TryShowTranslationStatus(capture.Version, status);
                         });
                     },
@@ -1835,7 +1948,8 @@ public partial class App : System.Windows.Application
                         telemetry = stageTelemetry;
                         screenshotEvidence?.Record("pipeline_timing", stageTelemetry);
                     },
-                    operation.Token);
+                    operation.Token, previousOutcome);
+                finished = true;
                 screenshotEvidence?.RecordOutcome(outcome);
                 if (outcome.FailureStage is TranslationPipelineStage.Ocr or TranslationPipelineStage.Scope)
                 {
@@ -1843,40 +1957,42 @@ public partial class App : System.Windows.Application
                         "pipeline-" + outcome.FailureStage.ToString().ToLowerInvariant(), 0);
                     WriteTranslationRunLog(runId, startedUtc, capture, translationRoute,
                         outcome, telemetry, "not-attempted-pipeline-" + outcome.FailureStage.ToString().ToLowerInvariant());
-                    overlay.TryShowTranslationStatus(capture.Version,
-                        outcome.FailureStage == TranslationPipelineStage.Scope
-                            ? "框选范围内未识别到可翻译文字。"
-                            : outcome.Status);
+                    var empty = outcome.FailureStage == TranslationPipelineStage.Scope;
+                    overlay.TryCompleteTranslationAttempt(capture.Version, empty
+                        ? Text("选区内未识别到可翻译文字，请调整选区。", "No translatable text was found. Adjust the selection.")
+                        : Text("图片文字识别失败，可重试当前选区。", "Text recognition failed. You can retry this capture."),
+                        canRetry: !empty);
                     return;
                 }
 
                 var costEstimate = outcome.Results
                     .Select(static result => result.CostEstimate)
                     .FirstOrDefault(static estimate => estimate is not null);
-                var success = new TranslationResult(
-                    true,
-                    string.Join(Environment.NewLine, outcome.LayoutItems.Select(static block => block.Text)),
-                    TranslationStatusText.FormatOverlayOutcome(translationRoute, outcome, costEstimate),
-                    costEstimate);
                 if (_overlayTranslationOperations.IsCurrent(operation.Version))
                 {
-                    var applied = overlay.ShowTranslation(capture.Version, capture.CaptureBounds,
-                        outcome.LayoutItems);
+                    var canRetry = outcome.Results.Any(static result => !result.IsSuccess);
+                    var hasOutput = outcome.IsSuccess || outcome.Results.Any(static result =>
+                        result.SemanticOutcome == TranslationSemanticOutcome.Translated);
+                    var applied = hasOutput && overlay.ShowTranslation(capture.Version, capture.CaptureBounds, outcome.LayoutItems);
                     if (applied) overlay.ShowTranslationFallback(capture.Version, outcome);
-                    var overlayDecision = !applied ? "overlay-refused"
-                        : outcome.LayoutItems.Count == 0 ? "accepted-empty-overlay"
+                    var overlayDecision = !hasOutput ? "no-translation-to-show"
+                        : !applied ? "overlay-refused"
+                        : outcome.LayoutItems.Count == 0 ? outcome.IsSuccess ? "no-overlay-needed" : "reading-only"
                         : "accepted-by-overlay";
+                    overlay.TryCompleteTranslationAttempt(
+                        capture.Version,
+                        TranslationStatusText.FormatOverlayOutcome(translationRoute, outcome, costEstimate, interfaceLanguage),
+                        isDeepSeek ? TranslationStatusText.FormatDeepSeekTooltip(costEstimate) : null,
+                        new OverlayTranslationCheckpoint(translationSettings.TranslationTargetLanguage, outcome),
+                        canRetry, canRetry && CanTryLocal());
                     screenshotEvidence?.RecordOverlayDecision(applied,
                         overlayDecision, outcome.LayoutItems.Count);
-                    if (applied && outcome.LayoutItems.Count > 0)
-                        screenshotEvidence?.SaveRenderedLayer(() => SelectionTranslationLayerRenderer.RenderOverlay(
-                            capture.Bitmap.Width, capture.Bitmap.Height, outcome.LayoutItems));
                     WriteTranslationRunLog(runId, startedUtc, capture, translationRoute,
                         outcome, telemetry, overlayDecision);
-                    overlay.TryShowTranslationStatus(
-                        capture.Version,
-                        success.Status,
-                        isDeepSeek ? TranslationStatusText.FormatDeepSeekTooltip(costEstimate) : null);
+                    if (applied && outcome.LayoutItems.Count > 0 && screenshotEvidence is not null)
+                        await screenshotEvidence.SaveRenderedLayerAfterUiAsync(Dispatcher,
+                            () => SelectionTranslationLayerRenderer.RenderOverlay(
+                                capture.Bitmap.Width, capture.Bitmap.Height, outcome.LayoutItems));
                 }
                 else
                 {
@@ -1887,21 +2003,41 @@ public partial class App : System.Windows.Application
             }
             catch (OperationCanceledException)
             {
-                // Overlay lifetime owns cancellation; no detached continuation remains.
+                finished = true;
                 WriteTranslationRuntimeFailure(runId, startedUtc, capture, "cancelled");
                 screenshotEvidence?.RecordTerminalFailure("cancelled", activeStage?.ToString());
                 screenshotEvidence?.RecordOverlayDecision(false, "cancelled", 0);
+                overlay.TryCompleteTranslationAttempt(capture.Version,
+                    Text("翻译已停止，可以重试当前选区。", "Translation stopped. You can retry this capture."),
+                    canRetry: true, allowLocalFallback: CanTryLocal());
             }
             catch (Exception exception)
             {
+                finished = true;
                 WriteTranslationRuntimeFailure(runId, startedUtc, capture, "unhandled");
                 screenshotEvidence?.RecordTerminalFailure(exception.GetType().Name,
                     activeStage?.ToString());
                 screenshotEvidence?.RecordOverlayDecision(false, "unhandled", 0);
-                overlay.TryShowTranslationStatus(capture.Version, "翻译失败，未显示任何私密诊断。");
+                overlay.TryCompleteTranslationAttempt(capture.Version,
+                    Text("翻译未完成，可以重试当前选区。", "Translation did not complete. You can retry this capture."),
+                    canRetry: true, allowLocalFallback: CanTryLocal());
             }
         }
     }
+
+    private static bool HasLocalTranslationFiles(string? configuredModelPath)
+    {
+        try
+        {
+            return TranslationFileCheck.Inspect(TranslationRouteKind.LocalLmt, AppContext.BaseDirectory, configuredModelPath)
+                is { MissingFiles.Count: 0 };
+        }
+        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     private void WriteTranslationRunLog(
         string runId,
         DateTimeOffset startedUtc,
@@ -1913,6 +2049,10 @@ public partial class App : System.Windows.Application
     {
         var timing = telemetry ?? new TranslationPipelineTelemetry(0, 0, 0, 0);
         TranslationRunClassifier.TryClassify(outcome, out var classification);
+        var providerFailures = TranslationStatusText.CountProviderFailures(outcome.Results);
+        var errorCategory = providerFailures.Count == 1 ? providerFailures.Keys.Single()
+            : outcome.IsSuccess ? "none"
+            : outcome.FailureStage == TranslationPipelineStage.Ocr ? "ocr-failed" : outcome.Status;
         _translationRunLogWriter?.Write(new TranslationRunLog(
             TranslationRunLog.CurrentSchemaVersion,
             runId,
@@ -1934,9 +2074,20 @@ public partial class App : System.Windows.Application
             classification.LayoutRejectedCount,
             outcome.ExecutionTrace?.RecoveredCount ?? 0,
             new TranslationStageTiming(0, timing.OcrMilliseconds, timing.TranslationMilliseconds,
-                timing.LayoutMilliseconds, timing.TotalMilliseconds),
-            outcome.IsSuccess ? "none" : outcome.Status,
-            overlayDecision));
+                timing.LayoutMilliseconds, timing.TotalMilliseconds)
+            {
+                RecognitionMilliseconds = timing.RecognitionMilliseconds,
+                GroupingMilliseconds = timing.GroupingMilliseconds,
+                BackgroundPreparationMilliseconds = timing.BackgroundPreparationMilliseconds,
+                ProviderMilliseconds = timing.ProviderMilliseconds,
+                OcrStages = timing.OcrStages
+            },
+            errorCategory,
+            overlayDecision,
+            outcome.ExecutionTrace?.FallbackAttemptedCount ?? 0,
+            outcome.ExecutionTrace?.FailedCount ?? 0,
+            providerFailures,
+            TranslationRunClassifier.LayoutReasons(outcome.LayoutRejections)));
     }
 
     private void WriteTranslationRuntimeFailure(
@@ -2002,21 +2153,6 @@ public partial class App : System.Windows.Application
         var snapshot = operationSnapshot ?? ownedSnapshot!;
         var screenshotEvidence = ScreenshotTranslationEvidence.Current;
         screenshotEvidence?.RecordTranslationInputs(route, requests);
-        TranslationBatchOutcome Complete(TranslationBatchOutcome outcome)
-        {
-            screenshotEvidence?.RecordTranslationOutputs(outcome);
-            return outcome;
-        }
-
-        if (route == TranslationRouteKind.Machine)
-        {
-            var machine = snapshot.Machine!;
-            if (screenshotEvidence is not null)
-                machine = screenshotEvidence.ObserveMachineProvider(machine, "direct-machine");
-            var results = await machine.TranslateManyAsync(requests, cancellationToken).ConfigureAwait(false);
-            return Complete(new(results, new TranslationExecutionTrace(route, 0, 0, 0)));
-        }
-
         async Task<IReadOnlyList<TranslationResult>> Primary(
             TranslationRouteKind primaryRoute,
             IReadOnlyList<TranslationRequest> primaryRequests,
@@ -2036,28 +2172,14 @@ public partial class App : System.Windows.Application
                     "primary", primaryRoute, primaryRequests, Invoke).ConfigureAwait(false);
         }
 
-        if (snapshot.Settings.MachineTranslationFallbackEnabled)
-        {
-            var machine = snapshot.Machine!;
-            if (screenshotEvidence is not null)
-                machine = screenshotEvidence.ObserveMachineProvider(machine, "machine-fallback");
-            var outcome = await new TranslationFallbackCoordinator(Primary, machine)
-                .TranslateAsync(route, requests, cancellationToken).ConfigureAwait(false);
-            var attempted = outcome.Diagnostics
-                .Where(static diagnostic => diagnostic.Code.StartsWith("machine-fallback", StringComparison.Ordinal))
-                .Sum(static diagnostic => diagnostic.Count);
-            return Complete(new(outcome.Results, new TranslationExecutionTrace(
-                route,
-                attempted,
-                outcome.RecoveredCount,
-                outcome.FailedCount)));
-        }
-        var primaryResults = await Primary(route, requests, cancellationToken).ConfigureAwait(false);
-        return Complete(new(primaryResults, new TranslationExecutionTrace(
-            route,
-            0,
-            0,
-            0)));
+        var machine = snapshot.Machine;
+        if (machine is not null && screenshotEvidence is not null)
+            machine = screenshotEvidence.ObserveMachineProvider(machine,
+                route == TranslationRouteKind.Machine ? "direct-machine" : "machine-fallback");
+        var outcome = await VisualTranslationExecutionPolicy.ExecuteBatchAsync(
+            route, requests, Primary, machine, cancellationToken).ConfigureAwait(false);
+        screenshotEvidence?.RecordTranslationOutputs(outcome);
+        return outcome;
     }
 
     private static string CurrentApplicationVersion() => typeof(App).Assembly
@@ -2099,7 +2221,7 @@ public partial class App : System.Windows.Application
                     capture.Selection,capture.CaptureBounds,
                     words=result.Blocks.SelectMany(b=>b.Words).Select(w=>new {w.Bounds,w.IsDetectedLine,w.Evidence?.RawScore,
                         w.Evidence?.EngineId,w.Evidence?.ModelId,w.Evidence?.ModelSha256,
-                        reason=SelectionCapturePolicy.WordDisposition(capture.Selection,capture.CaptureBounds,w.Bounds) }).ToArray() });
+                        reason=SelectionCapturePolicy.WordDisposition(capture.Selection,capture.CaptureBounds,w.SelectionFootprint) }).ToArray() });
                 var applied=overlay.ShowExtractedText(
                     capture.Version,
                     text,
@@ -2178,9 +2300,11 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        var startupWarning = string.Join(" ", new[] { _settingsLoadWarning, _settingsCleanupRepairWarning }
+            .Where(static warning => !string.IsNullOrWhiteSpace(warning)));
         _settingsWindow = new SettingsWindow(
             _settings!,
-            _settingsLoadWarning,
+            startupWarning,
             _settingsApplyCoordinator!,
             _credentialVault,
             () => GetTranslationProvider(),
@@ -2209,8 +2333,11 @@ public partial class App : System.Windows.Application
         window.SettingsApplied += (_, settings) =>
         {
             _settingsLoadWarning = null;
+            if (_settings is { } prior && SettingsApplyCoordinator.CleanupScheduleChanged(prior, settings))
+                _settingsCleanupRepairWarning = null;
             ApplySettings(settings, registerHotkeys: true);
         };
+        window.CleanupScheduleRepaired += (_, _) => _settingsCleanupRepairWarning = null;
         window.HotkeyCaptureFocusChanged += (_, isCapturing) =>
         {
             if (isCapturing)
@@ -2285,12 +2412,7 @@ public partial class App : System.Windows.Application
     {
         if (_translationClosing) return;
         if (!TryResolveLiveRoute(requestedRoute, out var route)) return;
-        if (_liveStartup.Current is not null || _liveTranslationSession is not null) return;
-        if (LiveTranslationWorkerRegistry.HasUnresolvedWorker)
-        {
-            SetTrayTooltip(LiveUi("ClipRay | 等待上一项翻译退出", "ClipRay | Waiting for previous translation to finish"));
-            return;
-        }
+        if (_liveStartup.Current is not null) return;
         var settings = _settings!;
         try
         {
@@ -2299,6 +2421,18 @@ public partial class App : System.Windows.Application
                 LiveSelectionFactory ?? SelectLiveRegionAsync,
                 LiveWarmupFactory ?? WarmLiveRouteAsync,
                 LiveSessionFactory ?? StartLiveTranslationRegionAsync);
+        }
+        catch (LiveTranslationPipelineException exception) when (exception.Category == "machine-component-unavailable")
+        {
+            SetTrayTooltip(LiveUi("ClipRay | 本地机翻组件缺失", "ClipRay | Local translation files missing"));
+            _trayIcon?.ShowBalloonTip(5000, LiveUi("实时翻译未启动", "Live translation did not start"),
+                LiveUi("缺少本地机翻运行时或模型。请修复安装目录的 machine-translation 文件夹后重试。",
+                    "Local runtime or model missing. Restore the machine-translation folder and retry."),
+                Forms.ToolTipIcon.Warning);
+        }
+        catch (LiveTranslationPipelineException exception) when (exception.Category == "stale-worker-still-running")
+        {
+            SetTrayTooltip(LiveUi("ClipRay | 上一项翻译尚未退出，请稍后重试", "ClipRay | Previous translation still active. Retry shortly."));
         }
         catch (Exception)
         {
@@ -2313,8 +2447,17 @@ public partial class App : System.Windows.Application
         return await selector.SelectAsync();
     }
 
-    private Task WarmLiveRouteAsync(LiveTranslationOperation operation) => operation.Route == TranslationRouteKind.Machine
-        ? EnsureMachineTranslationWarmup() : WarmOcrAsync(_machineOcr, operation.Token);
+    private Task WarmLiveRouteAsync(LiveTranslationOperation operation)
+    {
+        if (operation.Route != TranslationRouteKind.Machine)
+            return WarmOcrAsync(_machineOcr, operation.Token);
+        // Check the actual bundled backend before starting selection. Other
+        // providers own their own dependencies and warmup contract.
+        if (GetMachineTranslationProvider() is LocalMachineTranslationProvider
+            && TranslationFileCheck.Inspect(operation.Route, AppContext.BaseDirectory) is { MissingFiles.Count: > 0 })
+            throw new LiveTranslationPipelineException("machine-component-unavailable");
+        return EnsureMachineTranslationWarmup();
+    }
 
     private async Task WarmOcrAsync(OcrService service, CancellationToken token)
     {
@@ -2430,9 +2573,10 @@ public partial class App : System.Windows.Application
         operation.CheckCurrent();
         var route = operation.Route;
         var liveSettings = operation.Settings;
-        using var services = CaptureTranslationServices(route, liveSettings);
         if (_liveTranslationSession is not null || _liveTranslationStartup is not null) return;
-        if (LiveTranslationWorkerRegistry.HasUnresolvedWorker)
+        var previousRetired = await LiveTranslationWorkerRegistry.WaitForRetirementAsync(operation.Token);
+        operation.CheckCurrent();
+        if (!previousRetired)
         {
             System.Windows.MessageBox.Show(
                 LiveUi("上一次实时翻译任务未能退出。为避免新旧任务并发串帧，请重启 ClipRay 后再试。",
@@ -2440,6 +2584,7 @@ public partial class App : System.Windows.Application
                 LiveUi("实时翻译未启动", "Live translation did not start"));
             return;
         }
+        using var services = CaptureTranslationServices(route, liveSettings);
         CloseLiveTranslationUi();
         var region = new Rectangle(
             (int)Math.Round(selected.X),
@@ -2534,7 +2679,7 @@ public partial class App : System.Windows.Application
         var liveRecognition = new LiveTranslationRecognitionCache(
             LiveTranslationRecognitionCache.CommonMachineProfile, region.Size, RecognizeMachineAsync);
         var liveOrchestrator = new TranslationApplicationOrchestrator(liveRecognition.RecognizeAsync,
-            TracedTranslate);
+            TracedTranslate) { InteractiveWork = null };
         if (stopControl is { CanPlaceOutside: false })
         {
             SetTrayTooltip(LiveUi("ClipRay | 请缩小实时翻译选区", "ClipRay | Select a smaller live translation region"));
@@ -2545,15 +2690,13 @@ public partial class App : System.Windows.Application
             stopControl.Close();
             return;
         }
-        using var startup = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
-        _liveTranslationStartup = startup;
+        _liveTranslationStartup = operation;
         LiveTranslationScreenCapture screenCapture;
         try
         {
             screenCapture = await PrepareLiveCaptureAsync(operation,
                 region,
                 CaptureSelectedPixels);
-            operation.CheckCurrent();
         }
         catch (OperationCanceledException)
         {
@@ -2577,7 +2720,7 @@ public partial class App : System.Windows.Application
         }
         finally
         {
-            if (ReferenceEquals(_liveTranslationStartup, startup)) _liveTranslationStartup = null;
+            if (ReferenceEquals(_liveTranslationStartup, operation)) _liveTranslationStartup = null;
         }
         Bitmap CaptureSelectedPixels(Rectangle bounds)
         {
@@ -2606,6 +2749,9 @@ public partial class App : System.Windows.Application
         LiveTranslationSession? session = null;
         try
         {
+        // From the instant preparation succeeds, even a late Stop that
+        // revokes this operation must pass through capture disposal below.
+        operation.CheckCurrent();
         var captureAttempt = 0L;
         Bitmap CaptureWithEvidence(Rectangle bounds)
         {
@@ -2920,7 +3066,6 @@ public partial class App : System.Windows.Application
     private void StopLiveTranslation()
     {
         _liveStartup.Stop();
-        _liveTranslationStartup?.Cancel();
         _liveTranslationSession?.Stop();
         CloseLiveTranslationUi();
         if (_stopLiveTranslationMenuItem is not null) _stopLiveTranslationMenuItem.Enabled = false;
@@ -3136,12 +3281,8 @@ public partial class App : System.Windows.Application
 
     private void RecordDeepSeekCost(DeepSeekCostEstimate? estimate)
     {
-        if (estimate is not null) TranslationCostRecording.TryRecord(estimate, value => _deepSeekCostLedger?.Record(value!), () =>
-        {
-            var message=AppUi("翻译已保留，费用统计未写入", "Translation retained; cost accounting unavailable");
-            if (OutputWarningOverride is not null) OutputWarning(message);
-            else Dispatcher.BeginInvoke(() => OutputWarning(message));
-        });
+        if (estimate is not null) TranslationCostRecording.TryRecord(estimate, value => _deepSeekCostLedger?.Record(value!),
+            () => TranslationPipelineTrace.Record("cost_accounting_unavailable", null));
     }
 
     private LocalTranslationProvider GetLocalTranslationProvider()
@@ -3242,6 +3383,14 @@ public partial class App : System.Windows.Application
                 () => !closed && ReferenceEquals(_overlay,overlay));
         }
         finally { overlay.Closed -= OnClosed; }
+    }
+
+    internal string RecordingStartedText(string language)
+    {
+        var shortcuts = HotkeyBindingPolicy.FormatForDisplay(_hotkeyRegistration?.ActiveFor("record-stop") ?? [], language);
+        return string.IsNullOrEmpty(shortcuts)
+            ? AppInterfaceLanguage.Text(language, "正在录屏，可从托盘菜单停止", "Recording. Stop from the tray menu.")
+            : AppInterfaceLanguage.Text(language, $"正在录屏，按 {shortcuts} 停止", $"Recording. Press {shortcuts} to stop.");
     }
 
     private async void StopRecording()

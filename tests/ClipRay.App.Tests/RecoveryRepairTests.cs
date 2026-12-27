@@ -29,19 +29,42 @@ internal static class RecoveryRepairTests
 
     public static void CaptureDeliveryFailureKeepsEditingState()
     {
-        var application = System.Windows.Application.Current ?? new System.Windows.Application();
+        var application = System.Windows.Application.Current ?? new System.Windows.Application
+            { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
         application.Resources["AppFont"] = new System.Windows.Media.FontFamily("Segoe UI, Microsoft YaHei UI");
         var bitmap = new Bitmap(40, 40);
+        bitmap.SetPixel(8, 8, Color.CornflowerBlue);
         var overlay = new SelectionOverlayWindow(new CapturedFrame(bitmap, new Rectangle(0, 0, 40, 40)), new PixelRect(0, 0, 30, 30));
-        var delivery = typeof(SelectionOverlayWindow).GetProperty("CaptureDelivery");
-        if (delivery is null) throw new Exception("Capture has no acknowledged delivery boundary.");
-        delivery.SetValue(overlay, (Func<Bitmap, bool>)(_ => false));
+        var attempts = new List<byte[]>();
+        overlay.CaptureDelivery = image =>
+        {
+            using var stream = new MemoryStream();
+            image.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
+            attempts.Add(stream.ToArray());
+            return attempts.Count == 2;
+        };
         var closed = false;
         overlay.Closed += (_, _) => closed = true;
-        typeof(SelectionOverlayWindow).GetMethod("ConfirmSelection", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(overlay, null);
-        if (closed) throw new Exception("Failed save closed the editor.");
-        _ = bitmap.GetPixel(0, 0);
-        overlay.Close();
+        void Confirm()
+        {
+            typeof(SelectionOverlayWindow).GetMethod("ConfirmSelection",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(overlay, null);
+            overlay.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ContextIdle);
+        }
+        try
+        {
+            Confirm();
+            if (closed || attempts.Count != 1) throw new Exception("Failed delivery was not acknowledged with the editor open.");
+            _ = bitmap.GetPixel(0, 0);
+            Confirm();
+            if (!closed || attempts.Count != 2 || !attempts[0].SequenceEqual(attempts[1]))
+                throw new Exception("Retry did not deliver the same image and close the editor.");
+            using var saved = new MemoryStream(attempts[1]);
+            using var restored = new Bitmap(saved);
+            if (restored.Size != new Size(30, 30) || restored.GetPixel(8, 8).ToArgb() != Color.CornflowerBlue.ToArgb())
+                throw new Exception("Saved pixels were not preserved through retry.");
+        }
+        finally { if (!closed) overlay.Close(); }
     }
 
     public static void ClipboardFailureDoesNotLoseSavedImage()
@@ -61,7 +84,8 @@ internal static class RecoveryRepairTests
     public static void LongPreviewCanRetryClipboardWithoutOwningSave()
     {
         using var bitmap = new Bitmap(20, 20);
-        _ = System.Windows.Application.Current ?? new System.Windows.Application();
+        _ = System.Windows.Application.Current ?? new System.Windows.Application
+            { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
         var retries = 0;
         var preview = new ScrollCaptureResultWindow(bitmap, ScrollCaptureStopReason.FrameLimit,
             Path.Combine(Path.GetTempPath(), "already-saved.png"), clipboardCopied: false,

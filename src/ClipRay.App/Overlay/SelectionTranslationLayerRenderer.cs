@@ -24,8 +24,7 @@ public static class SelectionTranslationLayerRenderer
             Height = height,
             ClipToBounds = true,
         };
-        foreach (var item in items)
-            canvas.Children.Add(TranslationOverlayElementFactory.CreatePositioned(item, 1, 1));
+        canvas.Children.Add(TranslationOverlayElementFactory.CreateLayer(items, 1, 1));
         canvas.Measure(new System.Windows.Size(width, height));
         canvas.Arrange(new Rect(0, 0, width, height));
 

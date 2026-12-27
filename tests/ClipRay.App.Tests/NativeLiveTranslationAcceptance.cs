@@ -264,15 +264,17 @@ internal static class NativeLiveTranslationAcceptance
         for (var y = 0; y < Height; y++)
         for (var x = 0; x < Width; x++)
         {
-            // Fractional WPF edges may cover part of a pixel. Only pixels wholly
-            // outside every layout rectangle count as protected neighbors.
-            var inside = items.Any(item => x + 1 > item.Bounds.Left && x < item.Bounds.Right
-                && y + 1 > item.Bounds.Top && y < item.Bounds.Bottom);
+            // Erasure and text have separate bounds, including integer source
+            // pixels surrounding a fractional OCR box. Protect every pixel
+            // outside their union; never pretend the target box owns erasure.
+            bool InRectangle(PixelRect bounds) => x + 1 > bounds.Left && x < bounds.Right
+                && y + 1 > bounds.Top && y < bounds.Bottom;
+            var inside = items.Any(item => InRectangle(item.PatchBounds) || InRectangle(item.Bounds));
             var alpha = bytes[(y * Width + x) * 4 + 3];
             if (alpha > 0) painted++;
             if (!inside)
             {
-                Require(alpha == 0, "Overlay changed an adjacent pixel outside layout bounds.");
+                Require(alpha == 0, "Overlay changed an adjacent pixel outside the source/text footprint.");
                 Require(source.GetPixel(x, y).ToArgb() == rendered.GetPixel(x, y).ToArgb(),
                     "Composited rendering changed an adjacent source pixel.");
             }

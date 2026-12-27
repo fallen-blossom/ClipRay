@@ -49,8 +49,19 @@ internal sealed class LiveTranslationRegionScheduler
         bool Outside(VisualTextRegion region) => !Intersects(window, region.Bounds);
         var oldRegions = previous.SourceRegions.Where(region => Outside(region) || failedRecognition);
         var sourceRegions = oldRegions.Concat(crop.SourceRegions).ToArray();
-        var outsideItems = retained.Where(item => !Intersects(window,
-            item.SourceRegion?.Bounds ?? item.SourceBlock.Bounds)).ToArray();
+        bool ReplacedByCrop(InPlaceLayoutItem item)
+        {
+            var bounds = item.SourceRegion?.Bounds ?? item.SourceBlock.Bounds;
+            if (!Intersects(window, bounds)) return false;
+            // The retained items already have current source-pixel witnesses.
+            // Crop context can touch a committed detector margin by one pixel
+            // after a later OCR tightens its box. That intersection does not
+            // transfer ownership of this unchanged neighbour to the crop.
+            return bounds.Left >= window.Left && bounds.Top >= window.Top
+                && bounds.Right <= window.Right && bounds.Bottom <= window.Bottom
+                || crop.SourceRegions.Any(region => Intersects(bounds, region.Bounds));
+        }
+        var outsideItems = retained.Where(item => !ReplacedByCrop(item)).ToArray();
         var items = outsideItems.Concat(crop.LayoutItems).ToArray();
         // Previous reading text is retained only with a current pixel witness,
         // and never from the crop being replaced (including failed crops).
@@ -100,4 +111,8 @@ internal sealed class LiveTranslationRegionScheduler
     private static bool Intersects(Rectangle window, PixelRect bounds) =>
         window.Left < bounds.Right && window.Right > bounds.Left
         && window.Top < bounds.Bottom && window.Bottom > bounds.Top;
+
+    private static bool Intersects(PixelRect first, PixelRect second) =>
+        first.Left < second.Right && first.Right > second.Left
+        && first.Top < second.Bottom && first.Bottom > second.Top;
 }

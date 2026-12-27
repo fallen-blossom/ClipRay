@@ -22,20 +22,25 @@ namespace ClipRay.App.Overlay;
 
 public partial class SelectionOverlayWindow : Window
 {
-    private const double MinimumSelectionPixels = 8;
+    private const double MinimumSelectionPixels = WindowSnapService.MinimumExtent;
     private const uint SwpShowWindow = 0x0040;
+    private const uint SwpNoActivate = 0x0010;
+    private bool _behindPreview;
     private static readonly IntPtr HwndTopmost = new(-1);
 
     private readonly CapturedFrame _frame;
     private readonly PixelRect _pixelBounds;
     private readonly Ellipse[] _handles;
     private readonly WindowSnapService _windowSnapService;
+    internal double SnapPreparationMs { get; }
+    internal double FrozenImageMs { get; }
     private readonly DoubleEscapePolicy _doubleEscapePolicy = new();
     private readonly DispatcherTimer _escapeHintTimer;
     private readonly bool _showPreviewHint;
     private readonly IClipboardTextSink _clipboardTextSink;
     private readonly AppSettings _interactionSettings;
     private readonly OverlayLaunchMode _launchMode;
+    private readonly object? _confirmCaptureTooltip;
     private InteractionMode _mode;
     private ResizeHandle _activeHandle;
     private PixelPoint _dragStart;
@@ -54,26 +59,50 @@ public partial class SelectionOverlayWindow : Window
     private readonly OverlayTranslationSequencer _translationSequencer = new();
     private TranslationDisplayState? _translationDisplayState;
     private TranslationReadingFallback? _translationReadingFallback;
+    private OverlayTranslationCheckpoint? _translationCheckpoint;
+    private bool _translationPending;
+    private bool _translationCanRetry;
+    private bool _translationCanUseLocalFallback;
     private bool _readingTranslation;
     private bool _longCaptureActive;
     private bool _moveToolActive;
     private IReadOnlyList<PixelRect> _snapCandidates = [];
     private int _snapCandidateIndex;
     private PixelPoint _lastSnapPoint;
+    private System.Drawing.Point? _latestElementPoint;
     private SnapDetectionMode _snapDetectionMode = SnapDetectionMode.WindowFirst;
     private TranslationRouteKind _translationRoute;
+    private TranslationRouteKind _translationRetryRoute;
     private bool _captureDeliveryPending;
     private long _captureInputRevision;
 
     internal Func<ModifierKeys> ReadModifiers { get; set; } = HotkeyCapturePolicy.ReadCurrentModifiers;
     internal UiQueryScheduler SnapQueryScheduler { get; set; } = UiQueryScheduler.Shared;
-    internal TimeSpan SnapQueryBudget { get; set; } = TimeSpan.FromMilliseconds(180);
+    // Cold UIA providers may need several hundred milliseconds. A held Ctrl
+    // is an explicit request, not a reason to delay drawing the outer window.
+    internal TimeSpan? SnapQueryBudget { get; set; }
     internal Func<CancellationToken,Task> SnapQueryDelay { get; set; } = token=>Task.Delay(TimeSpan.FromMilliseconds(45),token);
     internal Func<System.Windows.Input.MouseEventArgs, PixelPoint>? ReadPointerOverride { get; set; }
     internal Func<System.Windows.Input.MouseEventArgs, MouseButtonState> ReadLeftButton { get; set; } = static e => e.LeftButton;
 
     private PixelPoint ReadPointer(System.Windows.Input.MouseEventArgs e) =>
         ReadPointerOverride?.Invoke(e) ?? ToPixel(e.GetPosition(OverlayCanvas));
+
+    private sealed class NoDesktopWindows : IWindowCandidateSource
+    {
+        public IEnumerable<WindowSnapCandidate> Enumerate() => [];
+    }
+
+    // Prepare WPF resources once, without capturing the desktop, creating a
+    // native handle, activating a window, or retaining a frame between uses.
+    internal static void PrepareResources(AppSettings settings)
+    {
+        using var placeholder = new CapturedFrame(
+            new Bitmap(1, 1, System.Drawing.Imaging.PixelFormat.Format32bppPArgb), new DrawingRectangle(0, 0, 1, 1));
+        var view = new SelectionOverlayWindow(placeholder, interactionSettings: settings,
+            windowCandidateSource: new NoDesktopWindows());
+        view.Close();
+    }
 
     public SelectionOverlayWindow(
         CapturedFrame frame,
@@ -93,21 +122,33 @@ public partial class SelectionOverlayWindow : Window
         _interactionSettings = interactionSettings ?? new AppSettings();
         _launchMode = launchMode;
         _translationRoute = ResolveConfiguredRoute(_interactionSettings);
+        _translationRetryRoute = _translationRoute;
+        var phase = System.Diagnostics.Stopwatch.GetTimestamp();
         _windowSnapService = new WindowSnapService(new PixelRect(
             frame.ScreenBounds.X,
             frame.ScreenBounds.Y,
             frame.ScreenBounds.Width,
             frame.ScreenBounds.Height), windowCandidateSource, uiElementCandidateSource);
-        _escapeHintTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
+        SnapPreparationMs = System.Diagnostics.Stopwatch.GetElapsedTime(phase).TotalMilliseconds;
+        _escapeHintTimer = new DispatcherTimer { Interval = DoubleEscapePolicy.Window };
         _escapeHintTimer.Tick += OnEscapeHintTimerTick;
         InitializeComponent();
         CaptureLocalization.ApplyStatic(this, _interactionSettings.InterfaceLanguage);
+        _confirmCaptureTooltip = ConfirmToolButton.ToolTip;
+        ToolTipService.SetShowOnDisabled(ConfirmToolButton, true);
         foreach (var entry in new[] { (PenWidthInput, "画笔粗细", "Pen width"), (TextSizeInput, "文字字号", "Text font size"), (MosaicBrushInput, "马赛克笔刷大小", "Mosaic brush size"),
             (MosaicBlockInput, "马赛克像素大小", "Mosaic pixel size") })
             System.Windows.Automation.AutomationProperties.SetName(entry.Item1, AppInterfaceLanguage.Text(_interactionSettings.InterfaceLanguage, entry.Item2, entry.Item3));
         System.Windows.Automation.AutomationProperties.SetName(SelectionWidthInput, AppInterfaceLanguage.Text(_interactionSettings.InterfaceLanguage, "选区宽度", "Selection width"));
         System.Windows.Automation.AutomationProperties.SetName(SelectionHeightInput, AppInterfaceLanguage.Text(_interactionSettings.InterfaceLanguage, "选区高度", "Selection height"));
         System.Windows.Automation.AutomationProperties.SetName(ExtractedTextBox, T("文字提取"));
+        System.Windows.Automation.AutomationProperties.SetName(TranslateToolButton, TranslationUi("翻译截图", "Translate capture"));
+        TranslationRouteButton.ToolTip = TranslationUi("临时选择翻译模型", "Choose a translation model for this capture");
+        System.Windows.Automation.AutomationProperties.SetName(TranslationRouteButton, (string)TranslationRouteButton.ToolTip);
+        TranslationCancelButton.Content = TranslationUi("停止翻译", "Stop translation");
+        TranslationRetryButton.Content = TranslationUi("重试翻译", "Retry translation");
+        TranslationLocalFallbackButton.Content = TranslationUi("改用本地 LMT", "Use Local LMT");
+        SelectTranslationRoute(_translationRoute);
         if (_launchMode == OverlayLaunchMode.Recording)
         {
             CaptureEditingTools.Visibility = Visibility.Collapsed;
@@ -125,12 +166,18 @@ public partial class SelectionOverlayWindow : Window
             LeftHandle,
         ];
 
-        FrozenImage.Source = BitmapSourceFactory.Create(frame.Bitmap);
+        phase = System.Diagnostics.Stopwatch.GetTimestamp();
+        var frozenFrame = BitmapSourceFactory.CreateFrozenFrame(frame.Bitmap);
+        FrozenImage.Source = frozenFrame;
+        _visualSnap = new FrozenRectangleSnap(frozenFrame, frame.ScreenBounds.X, frame.ScreenBounds.Y);
+        FrozenImageMs = System.Diagnostics.Stopwatch.GetElapsedTime(phase).TotalMilliseconds;
         SourceInitialized += PositionOverCapturedScreen;
         Loaded += (_, _) =>
         {
-            Focus();
+            if (!_behindPreview) Focus();
             UpdateVisuals();
+            if (!_behindPreview && IsVisible && _selection.IsEmpty && _snapInteraction.IsTracking)
+                UpdateSnapProposal(Clamp(ToPixel(Mouse.GetPosition(this))));
             if (_showPreviewHint)
             {
                 EscapeHint.Visibility = Visibility.Visible;
@@ -178,6 +225,8 @@ public partial class SelectionOverlayWindow : Window
     public event EventHandler<Bitmap>? CaptureConfirmed;
 
     private string T(string source) => CaptureLocalization.Text(_interactionSettings.InterfaceLanguage, source);
+    private string TranslationUi(string chinese, string english) =>
+        AppInterfaceLanguage.Text(_interactionSettings.InterfaceLanguage, chinese, english);
     public Func<Bitmap, bool>? CaptureDelivery { get; set; }
     public Func<Bitmap, Task<bool>>? CaptureDeliveryAsync { get; set; }
 
@@ -201,15 +250,17 @@ public partial class SelectionOverlayWindow : Window
     {
         _windowHandle = new WindowInteropHelper(this).Handle;
         var bounds = _frame.ScreenBounds;
-        SetWindowPos(_windowHandle, HwndTopmost, bounds.X, bounds.Y, bounds.Width, bounds.Height, SwpShowWindow);
+        SetWindowPos(_windowHandle, _behindPreview ? IntPtr.Zero : HwndTopmost, bounds.X, bounds.Y,
+            bounds.Width, bounds.Height, _behindPreview ? SwpNoActivate : SwpShowWindow);
     }
 
     private void OnMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ChangedButton != MouseButton.Left) return;
+        if (_behindPreview || e.ChangedButton != MouseButton.Left) return;
 
         var point = ReadPointer(e);
-        var pressedSnapProposal = _isSnapProposal && Contains(_selection, point);
+        // Pressing uses the same physical pixel convention as the hover query.
+        var pressedSnapProposal = _isSnapProposal && SelectionDrawableBounds.Contains(_selection, point);
         StopSnapTracking();
 
         if (IsControlSource(e.OriginalSource as DependencyObject))
@@ -299,6 +350,7 @@ public partial class SelectionOverlayWindow : Window
 
     private void OnMouseMove(object sender, System.Windows.Input.MouseEventArgs e)
     {
+        if (_behindPreview) return;
         var point = Clamp(ReadPointer(e));
         if (_mode == InteractionMode.None)
         {
@@ -414,9 +466,14 @@ public partial class SelectionOverlayWindow : Window
             CommitActiveEdit();
         }
 
-        if (_mode == InteractionMode.PendingSnapDecision)
+        // A busy UI or remote input can deliver the release without a final move.
+        if (_mode is InteractionMode.PendingSnapDecision or InteractionMode.PendingRedraw or InteractionMode.Draw)
         {
-            SetSelection(_snapSelection);
+            var end = Clamp(ReadPointer(e));
+            if (_mode == InteractionMode.Draw || HasMaterialDrag(end))
+                SetSelection(SelectionMath.FromPoints(_dragStart, end));
+            else if (_mode == InteractionMode.PendingSnapDecision)
+                SetSelection(_snapSelection);
         }
 
         _mode = InteractionMode.None;
@@ -438,6 +495,13 @@ public partial class SelectionOverlayWindow : Window
             e.ImeProcessedKey,
             e.DeadCharProcessedKey);
         var modifiers = ReadModifiers();
+        if (key == Key.Enter && modifiers == ModifierKeys.None
+            && (TranslationRouteButton.IsKeyboardFocusWithin || TranslationCancelButton.IsKeyboardFocusWithin
+                || TranslationRetryButton.IsKeyboardFocusWithin || TranslationLocalFallbackButton.IsKeyboardFocusWithin
+                || TranslationToggle.IsKeyboardFocusWithin || TranslationReadingButton.IsKeyboardFocusWithin))
+        {
+            return;
+        }
         if (key == Key.Escape && _readingTranslation && TextExtractionPanel.Visibility == Visibility.Visible)
         {
             CloseReadingPanel();
@@ -551,6 +615,8 @@ public partial class SelectionOverlayWindow : Window
 
     private void OnOverlayToolExecuted(object sender, ExecutedRoutedEventArgs e)
     {
+        if (_isSnapProposal && e.Command != OverlayTool.Cancel && e.Command != OverlayTool.Undo)
+            LockCurrentProposal();
         if (e.Command == OverlayTool.Cancel)
         {
             Close();
@@ -619,6 +685,7 @@ public partial class SelectionOverlayWindow : Window
 
     public void ShowLongCaptureProgress(int frameCount, string status)
     {
+        _longCaptureActive = true;
         ToolStatusText.Text = $"{status}：{frameCount} 帧";
         ToolStatus.Visibility = Visibility.Visible;
         StopLongCaptureButton.Visibility = Visibility.Visible;
@@ -655,18 +722,17 @@ public partial class SelectionOverlayWindow : Window
 
     private void StartLongCapture(ScrollCaptureMode mode)
     {
-        var region = new DrawingRectangle(
-            _frame.ScreenBounds.X + (int)_selection.X,
-            _frame.ScreenBounds.Y + (int)_selection.Y,
-            (int)_selection.Width,
-            (int)_selection.Height);
-        _longCaptureActive = true;
+        if (_longCaptureActive || _selection.Width < MinimumSelectionPixels || _selection.Height < MinimumSelectionPixels) return;
+        var region = ToCropRectangle(_selection, _frame.Bitmap.Width, _frame.Bitmap.Height);
+        region.Offset(_frame.ScreenBounds.Location);
         LongCaptureRequested?.Invoke(this, new LongCaptureRequest(region, mode));
     }
 
     public bool ShowTranslation(long version, PixelRect selectionSnapshot, IReadOnlyList<InPlaceLayoutItem> items)
     {
         if (!IsLoaded || !_translationSequencer.IsLatest(version)) return false;
+        var displayMode = _translationDisplayState?.Mode ?? TranslationDisplayMode.Translated;
+        if (items.Count > 0 || _translationDisplayState is not null) _captureInputRevision++;
         TranslationLayer.Children.Clear();
         if (items.Count == 0)
         {
@@ -679,14 +745,12 @@ public partial class SelectionOverlayWindow : Window
             .Select(item => item with
             {
                 Bounds = OverlayTranslationSequencer.MapToScreen(selectionSnapshot, item.Bounds),
+                ErasureBounds = OverlayTranslationSequencer.MapToScreen(selectionSnapshot, item.PatchBounds),
             })
             .ToArray();
-        foreach (var item in mappedItems)
-        {
-            TranslationLayer.Children.Add(TranslationOverlayElementFactory.CreatePositioned(
-                item, PixelScaleX, PixelScaleY));
-        }
-        _translationDisplayState = new TranslationDisplayState(TranslationDisplayMode.Translated, mappedItems);
+        TranslationLayer.Children.Add(TranslationOverlayElementFactory.CreateLayer(
+            mappedItems, PixelScaleX, PixelScaleY));
+        _translationDisplayState = new TranslationDisplayState(displayMode, mappedItems);
         ApplyTranslationDisplayState();
         TranslationToggle.Visibility = Visibility.Visible;
         return true;
@@ -707,10 +771,67 @@ public partial class SelectionOverlayWindow : Window
 
     public bool TryShowTranslationStatus(long version, string status, string? privacyNotice = null)
     {
-        if (!IsLoaded || !_translationSequencer.IsLatest(version)) return false;
+        if (!IsLoaded || !_translationPending || !_translationSequencer.IsLatest(version)) return false;
         ShowTranslationStatus(status, privacyNotice);
         return true;
     }
+
+    public bool TryCompleteTranslationAttempt(
+        long version,
+        string status,
+        string? tooltip = null,
+        OverlayTranslationCheckpoint? checkpoint = null,
+        bool? canRetry = null,
+        bool allowLocalFallback = false)
+    {
+        if (!IsLoaded || !_translationPending || !_translationSequencer.IsLatest(version)) return false;
+        _translationCheckpoint = checkpoint ?? _translationCheckpoint;
+        _translationCanRetry = canRetry ?? (checkpoint is null || !checkpoint.Outcome.IsSuccess);
+        _translationCanUseLocalFallback = allowLocalFallback;
+        SetTranslationPending(false);
+        ShowTranslationStatus(status, tooltip);
+        return true;
+    }
+
+    private void SetTranslationPending(bool pending)
+    {
+        var returnFocus = TranslationCancelButton.IsKeyboardFocusWithin || TranslationRetryButton.IsKeyboardFocusWithin
+            || TranslationLocalFallbackButton.IsKeyboardFocusWithin || (pending && TranslateToolButton.IsKeyboardFocusWithin);
+        _translationPending = pending;
+        TranslateToolButton.IsEnabled = !pending;
+        ConfirmToolButton.IsEnabled = !pending && !_captureDeliveryPending;
+        if (!_captureDeliveryPending)
+        {
+            ConfirmToolButton.ToolTip = pending
+                ? TranslationUi("请等待翻译完成，或停止翻译后保存当前画面。", "Wait for translation to finish or stop it to save the current image.")
+                : _confirmCaptureTooltip;
+        }
+        TranslationCancelButton.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
+        TranslationRetryButton.Visibility = !pending && _translationCanRetry ? Visibility.Visible : Visibility.Collapsed;
+        TranslationLocalFallbackButton.Visibility = !pending && _translationCanRetry && _translationCanUseLocalFallback
+            && _translationRetryRoute != TranslationRouteKind.LocalLmt
+            ? Visibility.Visible : Visibility.Collapsed;
+        if (returnFocus)
+        {
+            if (pending) TranslationCancelButton.Focus();
+            else if (_translationCanRetry) TranslationRetryButton.Focus();
+            else TranslateToolButton.Focus();
+        }
+    }
+
+    private void OnCancelTranslation(object sender, RoutedEventArgs e)
+    {
+        if (!_translationPending) return;
+        _translationSequencer.CancelPending();
+        _translationCanRetry = true;
+        SetTranslationPending(false);
+        ShowTranslationStatus(TranslationUi("已停止翻译；可以重试这张图。", "Translation stopped. You can retry this capture."));
+    }
+
+    private void OnRetryTranslation(object sender, RoutedEventArgs e) => RequestTranslation();
+
+    private void OnRetryTranslationLocally(object sender, RoutedEventArgs e) =>
+        StartTranslationAttempt(TranslationRouteKind.LocalLmt);
 
     private void OnTranslationToggle(object sender, RoutedEventArgs e)
     {
@@ -722,6 +843,7 @@ public partial class SelectionOverlayWindow : Window
             return;
         }
         _translationDisplayState = _translationDisplayState.Toggle();
+        _captureInputRevision++;
         ApplyTranslationDisplayState();
     }
 
@@ -734,19 +856,42 @@ public partial class SelectionOverlayWindow : Window
         TranslationToggle.Content = T(_translationDisplayState.ToggleLabel);
     }
 
-    private void RequestTranslation()
+    private void RequestTranslation() => StartTranslationAttempt(null);
+
+    private void StartTranslationAttempt(TranslationRouteKind? requestedRoute)
     {
-        if (_selection.Width < MinimumSelectionPixels || _selection.Height < MinimumSelectionPixels) return;
+        if (_translationPending || _captureDeliveryPending
+            || _selection.Width < MinimumSelectionPixels || _selection.Height < MinimumSelectionPixels) return;
         CommitTextEditor();
-        InvalidateInputResults();
+        if (TranslationRequested is not { } translate) return;
+        var route = requestedRoute ?? (_translationCanRetry ? _translationRetryRoute : _translationRoute);
+        if (!_translationCanRetry) _translationCheckpoint = null;
+        _translationRetryRoute = route;
+        if (!_readingTranslation && TextExtractionPanel.Visibility == Visibility.Visible)
+        {
+            TextExtractionPanel.Visibility = Visibility.Collapsed;
+            ExtractedTextBox.Clear();
+        }
+        var captureBounds = SelectionCapturePolicy.CreateOcrCaptureBounds(_selection, _pixelBounds);
         var request = _translationSequencer.Begin(_selection, LifetimeToken);
-        var captureBounds = SelectionCapturePolicy.CreateOcrCaptureBounds(request.Selection, _pixelBounds);
-        var bitmap = CreateRecognitionCapture(captureBounds);
-        TranslationCaptureDispatcher.Dispatch(
-            TranslationRequested,
-            this,
-            new TranslationCapture(request.Version, bitmap, request.Selection, captureBounds, _translationRoute, request.Token));
+        SetTranslationPending(true);
+        ShowTranslationStatus(TranslationUi("正在准备翻译…", "Preparing translation…"));
+        try
+        {
+            var bitmap = CreateRecognitionCapture(captureBounds);
+            TranslationCaptureDispatcher.Dispatch(translate, this,
+                new TranslationCapture(request.Version, bitmap, request.Selection, captureBounds,
+                    route, request.Token, _translationCheckpoint));
+        }
+        catch
+        {
+            TryCompleteTranslationAttempt(request.Version,
+                TranslationUi("未能开始翻译。请重试这张图。", "Translation could not start. Retry this capture."),
+                canRetry: true, allowLocalFallback: _translationCanUseLocalFallback);
+        }
     }
+
+    private void OnTranslationRouteButtonClick(object sender, RoutedEventArgs e) => ShowTranslationRouteMenuVisualPreview();
 
     private void OnTranslateToolRightClick(object sender, MouseButtonEventArgs e)
     {
@@ -758,7 +903,7 @@ public partial class SelectionOverlayWindow : Window
     {
         var menu = new System.Windows.Controls.ContextMenu
         {
-            PlacementTarget = TranslateToolButton,
+            PlacementTarget = TranslationRouteButton,
             Placement = System.Windows.Controls.Primitives.PlacementMode.Top,
             Style = (Style)FindResource("DarkContextMenuStyle"),
         };
@@ -803,8 +948,17 @@ public partial class SelectionOverlayWindow : Window
 
     private void SelectTranslationRoute(TranslationRouteKind route)
     {
-        if (_translationRoute != route) InvalidateInputResults();
+        var supersedesAttempt = _translationPending && _translationRetryRoute != route;
         _translationRoute = route;
+        _translationRetryRoute = route;
+        if (supersedesAttempt)
+        {
+            _translationSequencer.CancelPending();
+            _translationCanRetry = true;
+            SetTranslationPending(false);
+            ShowTranslationStatus(TranslationUi("已切换模型，可以用新模型重试这张图。", "Model changed. You can retry this capture with the new model."));
+        }
+        else SetTranslationPending(_translationPending);
         var routeName = T(TranslationRouteCatalog.Get(route).ShortName);
         TranslateToolButton.ToolTip = AppInterfaceLanguage.Text(_interactionSettings.InterfaceLanguage,
             $"翻译：{routeName}（右键切换）", $"Translate: {routeName} (right-click to change)");
@@ -815,6 +969,11 @@ public partial class SelectionOverlayWindow : Window
         CommitTextEditor();
         if (TextExtractionPanel.Visibility == Visibility.Visible)
         {
+            if (_readingTranslation)
+            {
+                CloseReadingPanel();
+                return;
+            }
             _translationSequencer.CancelPending();
             TextExtractionPanel.Visibility = Visibility.Collapsed;
             return;
@@ -858,6 +1017,18 @@ public partial class SelectionOverlayWindow : Window
             ? $"Read text ({_translationReadingFallback.Count})"
             : $"阅读译文（{_translationReadingFallback.Count}）";
         TranslationReadingButton.ToolTip = T("未原位显示的译文");
+        if (_readingTranslation && TextExtractionPanel.Visibility == Visibility.Visible)
+        {
+            if (_translationReadingFallback.Count > 0)
+                ExtractedTextBox.Text = _translationReadingFallback.Text;
+            else
+            {
+                TextExtractionPanel.Visibility = Visibility.Collapsed;
+                _readingTranslation = false;
+                if (_translationPending) TranslationCancelButton.Focus();
+                else TranslateToolButton.Focus();
+            }
+        }
         UpdateVisuals();
         return true;
     }
@@ -1144,10 +1315,12 @@ public partial class SelectionOverlayWindow : Window
     {
         var mode = SnapDetectionModePolicy.Resolve(modifiers);
         if (mode == _snapDetectionMode) return;
-
-        _snapDetectionMode = mode;
         if (_snapInteraction.IsTracking && _isSnapProposal)
-            UpdateSnapProposal(_lastSnapPoint);
+            ProposeAt(_lastSnapPoint, mode);
+        else if (_snapInteraction.IsTracking && _selection.IsEmpty && IsVisible && _windowHandle != IntPtr.Zero)
+            ProposeAt(Clamp(ToPixel(Mouse.GetPosition(this))), mode);
+        else
+            _snapDetectionMode = mode;
     }
 
     private void OnPresetColor(object sender, RoutedEventArgs e)
@@ -1253,122 +1426,6 @@ public partial class SelectionOverlayWindow : Window
         if (MosaicBlockValue is not null) MosaicBlockValue.Text = Math.Round(e.NewValue).ToString();
     }
 
-    private void UpdateSnapProposal(PixelPoint point)
-    {
-        if (!_snapInteraction.IsTracking
-            || _windowHandle == IntPtr.Zero
-            || (!_selection.IsEmpty && !_isSnapProposal))
-        {
-            return;
-        }
-
-        _lastSnapPoint = point;
-        var screenPoint = new System.Drawing.Point(
-            _frame.ScreenBounds.X + (int)Math.Round(point.X),
-            _frame.ScreenBounds.Y + (int)Math.Round(point.Y));
-        var immediate = _windowSnapService.TryGetCandidate(screenPoint, _windowHandle);
-        if (SnapProposalUpdatePolicy.ShouldReplaceWithImmediate(
-                _selection,
-                _isSnapProposal,
-                point,
-                immediate))
-        {
-            _snapCandidates = [immediate!.Value];
-            _snapCandidateIndex = 0;
-            ApplySnapCandidate();
-        }
-        else if (immediate is null && _isSnapProposal)
-        {
-            _snapCandidates = [];
-            _snapCandidateIndex = 0;
-            ApplySnapCandidate();
-        }
-
-        var requestVersion = _snapInteraction.BeginRefinement();
-        CancelSnapRefinement();
-        _snapRefinementDelay = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        _ = RefreshSnapCandidatesAsync(requestVersion, screenPoint, _snapRefinementDelay.Token);
-    }
-
-    private async Task RefreshSnapCandidatesAsync(
-        long requestVersion,
-        System.Drawing.Point screenPoint,
-        CancellationToken cancellationToken)
-    {
-        IReadOnlyList<PixelRect> candidates;
-        var scheduler=SnapQueryScheduler;
-        try
-        {
-            await SnapQueryDelay(cancellationToken);
-            var mode=_snapDetectionMode;
-            var handle=_windowHandle;
-            candidates = await _windowSnapService.GetCandidatesAsync(screenPoint,handle,mode,scheduler,SnapQueryBudget,cancellationToken);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-
-        if (scheduler.IsRetired || _lifetime.IsCancellationRequested || !_snapInteraction.CanAcceptRefinement(requestVersion))
-        {
-            return;
-        }
-
-        // Deadline/retired clients keep the already available window proposal.
-        if(candidates.Count==0) return;
-        _snapCandidates = candidates;
-        _snapCandidateIndex = 0;
-        ApplySnapCandidate();
-    }
-
-    private void ApplySnapCandidate()
-    {
-        if (!_snapInteraction.IsTracking || SnapQueryScheduler.IsRetired) return;
-
-        if (_snapCandidates.Count > 0)
-        {
-            var bounds = _snapCandidates[_snapCandidateIndex];
-            SetSelection(new PixelRect(
-                bounds.X - _frame.ScreenBounds.X,
-                bounds.Y - _frame.ScreenBounds.Y,
-                bounds.Width,
-                bounds.Height));
-            _isSnapProposal = true;
-            UpdateVisuals();
-        }
-        else if (_isSnapProposal)
-        {
-            SetSelection(default);
-            _isSnapProposal = false;
-            UpdateVisuals();
-        }
-    }
-
-    private void OnMouseWheel(object sender, MouseWheelEventArgs e)
-    {
-        if (!_snapInteraction.IsTracking || !_isSnapProposal || _snapCandidates.Count < 2) return;
-        var direction = e.Delta < 0 ? 1 : -1;
-        _snapCandidateIndex = (_snapCandidateIndex + direction + _snapCandidates.Count) % _snapCandidates.Count;
-        ApplySnapCandidate();
-        e.Handled = true;
-    }
-
-    private void StopSnapTracking()
-    {
-        _snapInteraction.StopTracking();
-        CancelSnapRefinement();
-        _snapCandidates = [];
-        _snapCandidateIndex = 0;
-    }
-
-    private void CancelSnapRefinement()
-    {
-        var cancellation = Interlocked.Exchange(ref _snapRefinementDelay, null);
-        if (cancellation is null) return;
-        cancellation.Cancel();
-        cancellation.Dispose();
-    }
-
     private bool HasMaterialDrag(PixelPoint point) =>
         WindowSnapService.HasMaterialDrag(_dragStart, point, MinimumSelectionPixels);
 
@@ -1401,6 +1458,7 @@ public partial class SelectionOverlayWindow : Window
             PositionTextExtractionPanel();
         }
 
+        SnapHint.Visibility = Visibility.Collapsed;
         if (_selection.IsEmpty)
         {
             SetElement(DimLeft, 0, 0, ActualWidth, ActualHeight);
@@ -1425,6 +1483,13 @@ public partial class SelectionOverlayWindow : Window
             SetElement(EditPreview, rect.X, rect.Y, rect.Width, rect.Height);
         }
 
+        if (_isSnapProposal && _snapInteraction.IsTracking && _snapDetectionMode == SnapDetectionMode.ElementFirst)
+        {
+            Toolbar.Visibility = Visibility.Collapsed;
+            SetHandlesVisibility(Visibility.Collapsed);
+            ShowSnapHint(rect);
+            return;
+        }
         PositionHandles(rect);
         SetHandlesVisibility(_moveToolActive ? Visibility.Collapsed : Visibility.Visible);
 
@@ -1499,10 +1564,8 @@ public partial class SelectionOverlayWindow : Window
 
     private void PositionToolFeedback(System.Windows.Point toolbarPoint, System.Windows.Size toolbarSize)
     {
-        TranslationToggle.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
-        TranslationReadingButton.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
-        ToolStatusText.MaxWidth = Math.Max(40, Math.Min(520, ActualWidth - 48
-            - TranslationToggle.DesiredSize.Width - TranslationReadingButton.DesiredSize.Width));
+        ToolFeedbackPanel.MaxWidth = Math.Max(1, ActualWidth - 36);
+        ToolStatusText.MaxWidth = Math.Max(1, Math.Min(520, ToolFeedbackPanel.MaxWidth - 26));
         ToolFeedbackPanel.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
         if (ToolFeedbackPanel.DesiredSize.Width <= 0 || ToolFeedbackPanel.DesiredSize.Height <= 0) return;
         var anchor = CreateToolFeedbackAnchor(toolbarPoint, toolbarSize);
@@ -1709,6 +1772,10 @@ public partial class SelectionOverlayWindow : Window
     {
         _captureInputRevision++;
         _translationSequencer.CancelPending();
+        _translationCheckpoint = null;
+        _translationCanRetry = false;
+        _translationCanUseLocalFallback = false;
+        SetTranslationPending(false);
         _translationDisplayState = null;
         TranslationLayer.Children.Clear();
         TranslationLayer.Visibility = Visibility.Collapsed;
@@ -1788,8 +1855,7 @@ public partial class SelectionOverlayWindow : Window
             if (ReferenceEquals(current, Toolbar)
                 || ReferenceEquals(current, ToolProperties)
                 || ReferenceEquals(current, TextExtractionPanel)
-                || ReferenceEquals(current, TranslationToggle)
-                || ReferenceEquals(current, TranslationReadingButton))
+                || ReferenceEquals(current, ToolFeedbackPanel))
             {
                 return true;
             }
@@ -1888,7 +1954,8 @@ public sealed class TranslationCapture : EventArgs, IDisposable
         PixelRect selection,
         PixelRect? captureBounds = null,
         TranslationRouteKind route = TranslationRouteKind.LocalLmt,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        OverlayTranslationCheckpoint? checkpoint = null)
     {
         Version = version;
         Bitmap = bitmap;
@@ -1896,6 +1963,7 @@ public sealed class TranslationCapture : EventArgs, IDisposable
         CaptureBounds = captureBounds ?? selection;
         Route = route;
         Token = token;
+        Checkpoint = checkpoint;
     }
 
     public long Version { get; }
@@ -1904,6 +1972,7 @@ public sealed class TranslationCapture : EventArgs, IDisposable
     public PixelRect CaptureBounds { get; }
     public TranslationRouteKind Route { get; }
     public CancellationToken Token { get; }
+    public OverlayTranslationCheckpoint? Checkpoint { get; }
     public void Dispose() => Bitmap.Dispose();
 }
 

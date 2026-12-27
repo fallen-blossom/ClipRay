@@ -230,7 +230,8 @@ public sealed class ScrollCaptureControlWindow : Window
         Status.Text = cancelled ? T("正在停止采集并保留片段…", "Stopping capture and keeping pieces…") : T("正在结束采集…", "Finishing capture…");
     }
 
-    private void RequestCompletion()
+    internal bool CanFinish => !_completionRequested;
+    internal void RequestCompletion()
     {
         if (_completionRequested) return;
         SetEnding(false);

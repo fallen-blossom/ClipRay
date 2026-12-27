@@ -194,6 +194,9 @@ public sealed class SettingsApplyCoordinator
         _executablePath = executablePath;
     }
 
+    internal string? RepairCleanupSchedule(AppSettings settings) =>
+        ExternalSettingsReconciler.RepairCleanupSchedule(settings, _cleanupScheduleRegistration, _executablePath);
+
     public void Apply(AppSettings prior, AppSettings updated)
     {
         ArgumentNullException.ThrowIfNull(prior);
@@ -263,7 +266,7 @@ public sealed class SettingsApplyCoordinator
         }
     }
 
-    private static bool CleanupScheduleChanged(AppSettings prior, AppSettings updated) =>
+    internal static bool CleanupScheduleChanged(AppSettings prior, AppSettings updated) =>
         prior.CleanupScheduleEnabled != updated.CleanupScheduleEnabled
         || updated.CleanupScheduleEnabled && (
             prior.CleanupDailyTime != updated.CleanupDailyTime

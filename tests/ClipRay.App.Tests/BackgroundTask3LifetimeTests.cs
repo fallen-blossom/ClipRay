@@ -306,6 +306,7 @@ internal static class BackgroundTask3LifetimeTests
         modelNetwork.EnableDeepSeek();
         Set(app, "_modelNetworkPolicy", modelNetwork);
         Set(app, "_liveStartup", new LiveTranslationStartupCoordinator());
+        Set(app, "_controlWindows", new Dictionary<System.Windows.Window, ClipRay.App.Capture.CaptureControlVisibility?>());
         Set(app, "_overlayTranslationOperations", new UiOperationOwner());
         Set(app, "_translationRetirements", new ResourceRetirementRegistry());
         Set(app, "_translationRequests", new AsyncResourceLifetime());

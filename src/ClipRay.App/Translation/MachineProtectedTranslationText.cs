@@ -12,6 +12,8 @@ internal sealed class MachineProtectedTranslationText
     private static readonly Regex SentenceProtectedPattern = new(
         WebAddressPattern + @"|[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+|\{\{[^{}]+\}\}|\{[^{}]+\}|</?[^>]+>|(?<![\p{L}\p{N}_])@[A-Za-z0-9_][\p{L}\p{N}_.-]*|%(?:\d+\$)?[a-zA-Z]|\b(?:Codex|ChatGPT|Anthropic|OpenAI|Grok|Astra)\b|\b[A-Za-z][A-Za-z0-9]*(?:[._-]\d+)+\b|\b(?:Ctrl|Alt|Shift|Win)(?:\+[A-Za-z0-9]+)+\b|\bF(?:[1-9]|1\d|2[0-4])\b",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex TargetScriptPattern = new(
+        @"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private MachineProtectedTranslationText(string source, MachineTranslationTextSegment[] segments)
     {
@@ -21,12 +23,18 @@ internal sealed class MachineProtectedTranslationText
 
     public string Source { get; }
     public IReadOnlyList<MachineTranslationTextSegment> Segments { get; }
+    public bool HasTargetScriptLiterals { get; private init; }
     private bool IsSentence { get; init; }
     private bool ExplicitJapanese { get; init; }
 
     public static MachineProtectedTranslationText Create(string source, bool keepSentenceContext = false, bool explicitJapanese = false)
     {
-        if(keepSentenceContext)
+        // Target-script text is a literal span, not evidence that every other phrase
+        // in the region is already translated. Japanese Han belongs to its source language.
+        var targetLiterals = TargetScriptPattern.Matches(source)
+            .Where(match => !IsJapaneseHan(source, match, explicitJapanese)).ToArray();
+        var hasTargetScript = targetLiterals.Length > 0;
+        if(keepSentenceContext && !hasTargetScript)
         {
             // An independent identity line is metadata, not part of the sentence.
             // Keep OCR-corrupted handles outside the English model while leaving
@@ -48,17 +56,54 @@ internal sealed class MachineProtectedTranslationText
         }
         var segments = new List<MachineTranslationTextSegment>();
         var position = 0;
-        foreach (Match match in ProtectedPattern.Matches(source).Where(match => !IsJapaneseHan(source, match, explicitJapanese)))
+        var ranges = ProtectedPattern.Matches(source).Where(match => !IsJapaneseHan(source, match, explicitJapanese))
+            .Select(match => (Start: match.Index, Length: match.Length)).ToList();
+        if (hasTargetScript)
         {
-            AddUnprotectedSegment(source[position..match.Index], segments);
-            segments.Add(new MachineTranslationTextSegment(match.Value, false));
-            position = match.Index + match.Length;
+            // Share established brand/code knowledge with the existing request factory.
+            // Do not recognize arbitrary capitalization as a brand or add translation terms.
+            // Script boundaries also delimit literals such as 中文API说明 even without
+            // spaces; Unicode word-boundary regexes alone cannot find those tokens.
+            void AddMixedLiteralRanges(int start, int length)
+            {
+                var fragment = source.Substring(start, length);
+                ranges.AddRange(ProtectedPattern.Matches(fragment)
+                    .Concat(SentenceProtectedPattern.Matches(fragment))
+                    .Where(match => !IsJapaneseHan(fragment, match, explicitJapanese))
+                    .Select(match => (start + match.Index, match.Length)));
+                ranges.AddRange(VisualTranslationRequestFactory.GetWhitespaceRepairProtectedRanges(fragment)
+                    .Where(range => !Regex.IsMatch(fragment.Substring(range.Start, range.Length),
+                        @"^[A-Za-z]+(?:-[A-Za-z]+)+$", RegexOptions.CultureInvariant))
+                    .Select(range => (start + range.Start, range.Length)));
+            }
+            var fragmentStart = 0;
+            foreach (var literal in targetLiterals)
+            {
+                AddMixedLiteralRanges(fragmentStart, literal.Index - fragmentStart);
+                fragmentStart = literal.Index + literal.Length;
+            }
+            AddMixedLiteralRanges(fragmentStart, source.Length - fragmentStart);
+        }
+        var ordered = ranges.OrderBy(range => range.Start).ThenByDescending(range => range.Length).ToArray();
+        for (var index = 0; index < ordered.Length; index++)
+        {
+            var start = ordered[index].Start;
+            var end = start + ordered[index].Length;
+            while (index + 1 < ordered.Length && ordered[index + 1].Start < end)
+            {
+                index++;
+                end = Math.Max(end, ordered[index].Start + ordered[index].Length);
+            }
+            AddUnprotectedSegment(source[position..start], segments);
+            segments.Add(new MachineTranslationTextSegment(source[start..end], false));
+            position = end;
         }
 
         AddUnprotectedSegment(source[position..], segments);
         if (segments.Count == 0)
             segments.Add(new MachineTranslationTextSegment(source, source.Any(char.IsLetter)));
-        return new MachineProtectedTranslationText(source, segments.ToArray()) { ExplicitJapanese=explicitJapanese };
+        return new MachineProtectedTranslationText(source, segments.ToArray())
+        { ExplicitJapanese=explicitJapanese, HasTargetScriptLiterals=hasTargetScript };
     }
 
     public bool TryReassemble(IReadOnlyList<string> translatedSegments,out string restored)

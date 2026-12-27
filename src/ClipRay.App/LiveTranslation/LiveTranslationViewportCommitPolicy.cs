@@ -35,17 +35,20 @@ internal static class LiveTranslationViewportCommitPolicy
         LiveTranslationRegionWitness candidate,
         LiveTranslationFrame frame,
         Func<InPlaceLayoutItem, bool>? sameSourceText = null,
-        bool sourceGeometryVerified = false)
+        LiveTranslationSemanticEvidence? latestEvidence = null)
     {
-        var changes = LiveTranslationChangePlanner.Analyze(source, current, sourceRegions);
         var expected = frame.ExpectedLayoutCount > 0 ? frame.ExpectedLayoutCount : candidate.Count;
         // Pixel-change shape can also come from segmented video. Inspect the
         // region witnesses before treating it as a whole-viewport replacement.
         // These entries certify their own source/render pixels independently.
-        var witness = candidate.RetainForViewportCommit(current, sameSourceText, sourceRegions);
+        var witness = candidate.RetainForViewportCommit(current, sameSourceText, sourceRegions, latestEvidence);
         var readingWitness=LiveTranslationReadingWitness.Create(source,
-            frame.ReadingCandidates.Count>0 ? frame.ReadingCandidates : frame.ReadingItems).RetainUnchanged(current);
-        if (changes.IsViewportReplacement && !sourceGeometryVerified && witness.Count == 0 && readingWitness.Count == 0)
+            frame.ReadingCandidates.Count>0 ? frame.ReadingCandidates : frame.ReadingItems)
+            .RetainUnchanged(current, latestEvidence);
+        if (witness.Count == 0 && readingWitness.Count == 0
+            && (latestEvidence is not null && sourceRegions.Any(latestEvidence.Contradicts)
+                || LiveTranslationChangePlanner.Analyze(source, current, sourceRegions).IsViewportReplacement
+                    && latestEvidence?.SameSourceStableGeometry(sourceRegions, source, current) != true))
             return new(LiveTranslationViewportCommitState.Stale, LiveTranslationRegionWitness.Empty,
                 LiveTranslationViewportResultState.Stale,
                 new(expected, candidate.Count, 0, frame.RejectedLayoutCount), []);
@@ -56,15 +59,16 @@ internal static class LiveTranslationViewportCommitPolicy
             if (item.TextLayout is { ShouldRender: false }
                 || item.TextLayout is { FontSizePixels: < TranslationTextLayoutPolicy.MinimumReadableFontSizePixels })
                 rejected[item] = "unreadable-text";
-            else if (item.Bounds.IsEmpty || !double.IsFinite(item.Bounds.Left + item.Bounds.Top
-                    + item.Bounds.Right + item.Bounds.Bottom)
-                || item.Bounds.Left < 0 || item.Bounds.Top < 0
-                || item.Bounds.Right > current.Width || item.Bounds.Bottom > current.Height)
+            else if (item.Bounds.IsEmpty || item.PatchBounds.IsEmpty
+                || !double.IsFinite(item.RenderBounds.Left + item.RenderBounds.Top
+                    + item.RenderBounds.Right + item.RenderBounds.Bottom)
+                || item.RenderBounds.Left < 0 || item.RenderBounds.Top < 0
+                || item.RenderBounds.Right > current.Width || item.RenderBounds.Bottom > current.Height)
                 rejected[item] = "out-of-bounds";
         }
         for (var first = 0; first < items.Count; first++)
         for (var second = first + 1; second < items.Count; second++)
-            if (HasMaterialOverlap(items[first].Bounds, items[second].Bounds)
+            if (HasMaterialOverlap(items[first].RenderBounds, items[second].RenderBounds)
                 && !IsOnlyAdjacentParagraphMarginOverlap(items[first], items[second]))
             {
                 rejected.TryAdd(items[first], "material-overlap");
@@ -72,8 +76,8 @@ internal static class LiveTranslationViewportCommitPolicy
             }
         var quarantined = items.Where(rejected.ContainsKey).Select(item =>
             new LiveTranslationLayoutQuarantine(item.SourceRegion?.Id,
-                rejected[item], item.Bounds.X, item.Bounds.Y,
-                item.Bounds.Width, item.Bounds.Height, item.TextLayout?.FontSizePixels)).ToArray();
+                rejected[item], item.RenderBounds.X, item.RenderBounds.Y,
+                item.RenderBounds.Width, item.RenderBounds.Height, item.TextLayout?.FontSizePixels)).ToArray();
         witness = witness.RetainItems(item => !rejected.ContainsKey(item));
         var measuredFrame = frame with { RejectedLayoutCount = frame.RejectedLayoutCount + quarantined.Length };
         var metrics = Measure(source, measuredFrame, candidate.Count, witness.Items);
@@ -92,13 +96,15 @@ internal static class LiveTranslationViewportCommitPolicy
         var expected = frame.ExpectedLayoutCount > 0 ? frame.ExpectedLayoutCount : candidateLayouts;
         var unreadable = retained.Count(item => item.TextLayout is { ShouldRender: false }
             || item.TextLayout is { FontSizePixels: < TranslationTextLayoutPolicy.MinimumReadableFontSizePixels });
-        var outOfBounds = retained.Count(item => item.Bounds.IsEmpty
-            || item.Bounds.Left < 0 || item.Bounds.Top < 0
-            || item.Bounds.Right > viewport.Width || item.Bounds.Bottom > viewport.Height);
+        var outOfBounds = retained.Count(item => item.Bounds.IsEmpty || item.PatchBounds.IsEmpty
+            || !double.IsFinite(item.RenderBounds.Left + item.RenderBounds.Top
+                + item.RenderBounds.Right + item.RenderBounds.Bottom)
+            || item.RenderBounds.Left < 0 || item.RenderBounds.Top < 0
+            || item.RenderBounds.Right > viewport.Width || item.RenderBounds.Bottom > viewport.Height);
         var overlaps = 0;
         for (var first = 0; first < retained.Count; first++)
         for (var second = first + 1; second < retained.Count; second++)
-            if (HasMaterialOverlap(retained[first].Bounds, retained[second].Bounds)
+            if (HasMaterialOverlap(retained[first].RenderBounds, retained[second].RenderBounds)
                 && !IsOnlyAdjacentParagraphMarginOverlap(retained[first], retained[second])) overlaps++;
         var retainedPrimary = retained.Where(item => item.SourceRegion?.Role
             is VisualTextRole.Body or VisualTextRole.Heading).ToArray();

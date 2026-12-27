@@ -12,7 +12,10 @@ internal static class TranslationWireTrace
     {
         ArgumentNullException.ThrowIfNull(write);
         var previous = Sink.Value;
-        Sink.Value = write;
+        // This scope can flow to concurrent readers or provider ranges.
+        // Keep local collectors safe without holding a lock across their work.
+        var gate = new object();
+        Sink.Value = (kind, data) => { lock (gate) write(kind, data); };
         return new Restore(previous);
     }
 

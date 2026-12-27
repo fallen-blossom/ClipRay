@@ -17,6 +17,61 @@ internal sealed class LiveTranslationRegionWitness
     public IReadOnlyList<InPlaceLayoutItem> Items => _entries.Select(entry => entry.Item).ToArray();
     public int Count => _entries.Length;
 
+    // A scroll is a local template correspondence, not a frame-similarity score.
+    // First keep exact stationary objects (headers/sidebars). For moved objects
+    // the complete source + erasure + target footprint must occur at its new
+    // location. The old patch and typography then move together without OCR.
+    internal LiveTranslationMotionProjection FollowVerticalMotion(
+        LiveTranslationPixelSnapshot current, CancellationToken cancellationToken = default)
+    {
+        if (_entries.Length == 0) return new(this, [], false);
+        var stationary = new List<(Entry Entry, int Delta)>();
+        var moving = new List<(Entry Entry, IReadOnlyList<int> Deltas)>();
+        foreach (var entry in _entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (entry.Source.MatchesAt(current, entry.Bounds, 0, 0))
+                stationary.Add((entry, 0));
+            else
+            {
+                var deltas = entry.Source.ExactVerticalMatches(current, entry.Bounds, cancellationToken);
+                if (deltas.Count > 0) moving.Add((entry, deltas));
+            }
+        }
+        if (moving.Count == 0) return new(this, [], false);
+
+        // Repeated labels alone cannot choose a destination. An unambiguous
+        // neighbour may certify a shared displacement; every repeated object
+        // still independently passes the complete pixel comparison.
+        var supported = moving.Where(item => item.Deltas.Count == 1)
+            .Select(item => item.Deltas[0]).ToHashSet();
+        var selected = new List<(Entry Entry, int Delta)>(stationary);
+        foreach (var item in moving)
+        {
+            var eligible = item.Deltas.Count == 1 ? item.Deltas.ToArray()
+                : item.Deltas.Where(supported.Contains).ToArray();
+            if (eligible.Length == 1) selected.Add((item.Entry, eligible[0]));
+        }
+        if (!selected.Any(item => item.Delta != 0)) return new(this, [], false);
+
+        var duplicates = selected.GroupBy(item => new Rectangle(item.Entry.Bounds.X,
+                item.Entry.Bounds.Y + item.Delta, item.Entry.Bounds.Width, item.Entry.Bounds.Height))
+            .Where(group => group.Count() > 1).SelectMany(group => group.Select(item => item.Entry)).ToHashSet();
+        var entries = new List<Entry>();
+        var mappings = new List<LiveTextObjectWitness>();
+        foreach (var (entry, delta) in selected)
+        {
+            if (duplicates.Contains(entry)) continue;
+            var item = delta == 0 ? entry.Item : LiveTranslationFrameCoordinates.Translate(
+                new LiveTranslationFrame("motion", "witnessed", [entry.Item]), 0, delta).LayoutItems[0];
+            var bounds = new Rectangle(entry.Bounds.X, entry.Bounds.Y + delta, entry.Bounds.Width, entry.Bounds.Height);
+            entries.Add(new(item, bounds, current.Hash(bounds), current));
+            mappings.Add(new(entry.Item, item));
+        }
+        return mappings.Any(pair => pair.Previous.Bounds != pair.Current.Bounds)
+            ? new(new(entries.ToArray()), mappings, true) : new(this, [], false);
+    }
+
     public LiveTranslationRegionWitness RetainItems(Func<InPlaceLayoutItem, bool> keep)
     {
         var retained = _entries.Where(entry => keep(entry.Item)).ToArray();
@@ -30,10 +85,11 @@ internal sealed class LiveTranslationRegionWitness
         foreach (var item in items)
         {
             var region = item.SourceRegion?.Bounds ?? item.SourceBlock.Bounds;
-            var left = Math.Min(item.Bounds.Left, region.Left);
-            var top = Math.Min(item.Bounds.Top, region.Top);
-            var right = Math.Max(item.Bounds.Right, region.Right);
-            var bottom = Math.Max(item.Bounds.Bottom, region.Bottom);
+            var render = item.RenderBounds;
+            var left = Math.Min(render.Left, region.Left);
+            var top = Math.Min(render.Top, region.Top);
+            var right = Math.Max(render.Right, region.Right);
+            var bottom = Math.Max(render.Bottom, region.Bottom);
             var angle = (item.TextLayout?.RotationDegrees ?? 0) * Math.PI / 180;
             if (Math.Abs(angle) > 0.00001)
             {
@@ -118,89 +174,70 @@ internal sealed class LiveTranslationRegionWitness
 
     public LiveTranslationRegionWitness RetainForViewportCommit(LiveTranslationPixelSnapshot current,
         Func<InPlaceLayoutItem, bool>? sameSourceText = null,
-        IReadOnlyList<VisualTextRegion>? sourceRegions = null)
+        IReadOnlyList<VisualTextRegion>? sourceRegions = null,
+        LiveTranslationSemanticEvidence? latestEvidence = null)
     {
         var retained = new List<Entry>();
         var changed = false;
-        InPlaceLayoutPlan? refreshedPlan = null;
-        bool matches(VisualTextRegion region, InPlaceLayoutItem item) => item.SourceRegion is { } source
-            && (ReferenceEquals(source, region) || source.Id == region.Id
-                && source.SourceText == region.SourceText && source.Bounds == region.Bounds);
-        InPlaceLayoutPlan? refresh()
+        Bitmap? appearanceSource = null;
+        try
         {
-            if (sourceRegions is null || sourceRegions.Count == 0) return null;
-            if (refreshedPlan is not null) return refreshedPlan;
-            using var bitmap = current.ToBitmap();
-            // Geometry/text have semantic evidence, but the color/weight of an
-            // individual source word may have changed with the backing. Reuse
-            // the existing lines without OCR and measure their current spans.
-            var observedStyles = VisualTextRegionBuilder.Build(sourceRegions.SelectMany(region => region.Lines)
-                    .Distinct().ToArray(), bitmap).SelectMany(region => region.SourceStyleSpans).ToArray();
-            var refreshedRegions = sourceRegions.Select(region => region with
+            foreach (var entry in _entries)
             {
-                SourceStyleSpans = region.SourceStyleSpans.Select(span => span with
+                if (entry.Bounds.Right > current.Width || entry.Bounds.Bottom > current.Height) { changed = true; continue; }
+                var hash = current.Hash(entry.Bounds);
+                if (hash.AsSpan().SequenceEqual(entry.Hash))
                 {
-                    Style = observedStyles.FirstOrDefault(observed => observed.Text == span.Text
-                        && observed.Bounds == span.Bounds)?.Style
-                        ?? span.Style with { Confidence = VisualStyleConfidence.Low },
-                }).ToArray(),
-            }).ToArray();
-            var results = sourceRegions.Select(region =>
-            {
-                var translated = _entries.Select(static entry => entry.Item)
-                    .FirstOrDefault(item => matches(region, item));
-                return translated is null
-                    ? new TranslationResult(false, region.SourceText, "source-preserved")
-                    : new TranslationResult(true, translated.Text, "machine-completed")
-                        { TextAlignments = translated.TextAlignments };
-            }).ToArray();
-            refreshedPlan = InPlaceLayoutService.BuildRegionPlan(bitmap, refreshedRegions, results);
-            return refreshedPlan;
-        }
-        foreach (var entry in _entries)
-        {
-            if (entry.Bounds.Right > current.Width || entry.Bounds.Bottom > current.Height) { changed = true; continue; }
-            var hash = current.Hash(entry.Bounds);
-            if (hash.AsSpan().SequenceEqual(entry.Hash)) { retained.Add(entry); continue; }
-            changed = true;
-            if (sameSourceText is not null && !sameSourceText(entry.Item))
-                continue;
-            if (entry.Source.TryBackgroundShift(current, entry.Bounds, out var shift))
-            {
-                var item = entry.Item with {
-                    BackgroundColor = Shift(entry.Item.BackgroundColor, shift),
-                    MaskedPatchPng = ShiftPatch(entry.Item.MaskedPatchPng, entry.Item.BackgroundColor, shift),
-                    BackgroundPatchPng = ShiftPatch(entry.Item.BackgroundPatchPng, entry.Item.BackgroundColor, shift)
-                };
-                retained.Add(new(item, entry.Bounds, hash, current));
-                continue;
-            }
-            if (sameSourceText?.Invoke(entry.Item) == true)
-            {
-                // Matching OCR permits reuse of the translation and typography,
-                // but an animated backing needs a patch repaired from this frame.
-                // A failed repair leaves the source visible until the next retry.
-                if (entry.Item.MaskedPatchPng is not { Length: > 0 })
-                {
-                    retained.Add(new(entry.Item, entry.Bounds, hash, current));
+                    if (latestEvidence?.Contradicts(entry.Item) == true) changed = true;
+                    else retained.Add(entry);
                     continue;
                 }
-                var repaired = refresh()?.Items.FirstOrDefault(item =>
-                    item.SourceRegion is { } region && matches(region, entry.Item));
-                if (repaired?.MaskedPatchPng is { Length: > 0 })
+                changed = true;
+                if (sameSourceText is not null && !sameSourceText(entry.Item))
+                    continue;
+                if (entry.Source.TryBackgroundShift(current, entry.Bounds, out var shift))
                 {
-                    // Available blank space is frame-specific. Adopt the complete
-                    // refreshed layout and rebuild its source/display union hash;
-                    // a new patch must never stretch into an older text container.
-                    retained.AddRange(Create(current, [repaired])._entries);
+                    var item = entry.Item with {
+                        BackgroundColor = Shift(entry.Item.BackgroundColor, shift),
+                        MaskedPatchPng = ShiftPatch(entry.Item.MaskedPatchPng, entry.Item.BackgroundColor, shift),
+                        BackgroundPatchPng = ShiftPatch(entry.Item.BackgroundPatchPng, entry.Item.BackgroundColor, shift)
+                    };
+                    retained.Add(new(item, entry.Bounds, hash, current));
+                    continue;
                 }
-                continue;
+                if (sameSourceText?.Invoke(entry.Item) == true)
+                {
+                    // Matching OCR permits reuse of the translation and typography,
+                    // but an animated backing needs a patch repaired from this frame.
+                    // A failed repair leaves the source visible until the next retry.
+                    if (entry.Item.MaskedPatchPng is not { Length: > 0 })
+                    {
+                        retained.Add(new(entry.Item, entry.Bounds, hash, current));
+                        continue;
+                    }
+                    // Revalidation is an appearance transaction. Source identity and
+                    // geometry were already witnessed above; regrouping/reflowing here
+                    // would silently replace the committed layout outside its cache.
+                    appearanceSource ??= current.ToBitmap();
+                    var repaired = InPlaceLayoutService.RefreshAppearance(appearanceSource, entry.Item,
+                        sourceRegions ?? []);
+                    if (repaired?.MaskedPatchPng is { Length: > 0 })
+                    {
+                        if (repaired.Bounds != entry.Item.Bounds || repaired.PatchBounds != entry.Item.PatchBounds
+                            || repaired.Text != entry.Item.Text
+                            || !repaired.TextAlignments.SequenceEqual(entry.Item.TextAlignments))
+                            throw new InvalidOperationException("appearance-refresh-changed-render-identity");
+                        retained.AddRange(Create(current, [repaired])._entries);
+                    }
+                    continue;
+                }
+                // Pixel count cannot distinguish a one-letter edit from antialiasing
+                // or a caret. Without exact equality or a proven backing shift, the
+                // candidate belongs to an older source frame and cannot be published.
             }
-            // Pixel count cannot distinguish a one-letter edit from antialiasing
-            // or a caret. Without exact equality or a proven backing shift, the
-            // candidate belongs to an older source frame and cannot be published.
+            return changed ? new(retained.ToArray()) : this;
         }
-        return changed ? new(retained.ToArray()) : this;
+        finally { appearanceSource?.Dispose(); }
     }
 
     private static Color Shift(Color color, Color shift) => Color.FromArgb(color.A,
@@ -332,11 +369,17 @@ internal sealed class LiveTranslationPixelSnapshot
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         hash.AppendData(BitConverter.GetBytes(Width)); hash.AppendData(BitConverter.GetBytes(Height));
-        for (var y = bounds.Top; y < bounds.Bottom; y++)
-            hash.AppendData(_pixels, (y * Width + bounds.Left) * 4, bounds.Width * 4);
+        if (bounds.Left == 0 && bounds.Width == Width)
+            hash.AppendData(_pixels, bounds.Top * Width * 4, bounds.Height * Width * 4);
+        else
+            for (var y = bounds.Top; y < bounds.Bottom; y++)
+                hash.AppendData(_pixels, (y * Width + bounds.Left) * 4, bounds.Width * 4);
         return hash.GetHashAndReset();
     }
     public byte[] FullHash() => Hash(new(0, 0, Width, Height));
+    public bool HasSamePixels(LiveTranslationPixelSnapshot current) =>
+        Width == current.Width && Height == current.Height
+        && _pixels.AsSpan().SequenceEqual(current._pixels);
     public int CountChangedPixels(LiveTranslationPixelSnapshot current, Rectangle bounds)
     {
         if (Width != current.Width || Height != current.Height) return bounds.Width * bounds.Height;
@@ -348,6 +391,53 @@ internal sealed class LiveTranslationPixelSnapshot
             if (!_pixels.AsSpan(offset, 4).SequenceEqual(current._pixels.AsSpan(offset, 4))) changed++;
         }
         return changed;
+    }
+
+    internal bool MatchesAt(LiveTranslationPixelSnapshot current, Rectangle source, int x, int y)
+    {
+        var target = new Rectangle(source.X + x, source.Y + y, source.Width, source.Height);
+        if (Width != current.Width || Height != current.Height || source.Width <= 0 || source.Height <= 0
+            || !new Rectangle(0, 0, Width, Height).Contains(source)
+            || !new Rectangle(0, 0, current.Width, current.Height).Contains(target)) return false;
+        for (var row = 0; row < source.Height; row++)
+            if (!_pixels.AsSpan(((source.Y + row) * Width + source.X) * 4, source.Width * 4)
+                .SequenceEqual(current._pixels.AsSpan(((target.Y + row) * current.Width + target.X) * 4,
+                    source.Width * 4))) return false;
+        return true;
+    }
+
+    internal IReadOnlyList<int> ExactVerticalMatches(LiveTranslationPixelSnapshot current,
+        Rectangle bounds, CancellationToken cancellationToken = default)
+    {
+        if (Width != current.Width || Height != current.Height || bounds.Width <= 1 || bounds.Height <= 0
+            || !new Rectangle(0, 0, Width, Height).Contains(bounds)) return [];
+        // Choose a row containing real detail. Flat backing cannot identify an
+        // object; its many matching positions must never become a motion vector.
+        var anchor = -1;
+        var maximumTransitions = 0;
+        for (var row = bounds.Top; row < bounds.Bottom; row++)
+        {
+            var transitions = 0;
+            var offset = (row * Width + bounds.Left) * 4;
+            for (var column = 1; column < bounds.Width; column++)
+                if (!_pixels.AsSpan(offset + (column - 1) * 4, 4)
+                    .SequenceEqual(_pixels.AsSpan(offset + column * 4, 4))) transitions++;
+            if (transitions > maximumTransitions) { maximumTransitions = transitions; anchor = row; }
+        }
+        if (anchor < 0) return [];
+        var matches = new List<int>();
+        var sourceRow = _pixels.AsSpan((anchor * Width + bounds.Left) * 4, bounds.Width * 4);
+        var anchorOffset = anchor - bounds.Top;
+        for (var top = 0; top <= current.Height - bounds.Height; top++)
+        {
+            if ((top & 63) == 0) cancellationToken.ThrowIfCancellationRequested();
+            var delta = top - bounds.Top;
+            if (delta == 0) continue;
+            if (sourceRow.SequenceEqual(current._pixels.AsSpan(
+                    ((top + anchorOffset) * Width + bounds.Left) * 4, bounds.Width * 4))
+                && MatchesAt(current, bounds, 0, delta)) matches.Add(delta);
+        }
+        return matches;
     }
     // Conservative hover gate: a small, dominant backing shift may move antialias
     // shades toward the unchanged foreground. A new/removed stroke cannot fit that
@@ -470,3 +560,6 @@ internal sealed class LiveTranslationPixelSnapshot
 internal sealed record LiveTranslationPixelChangeEvidence(
     long ChangedPixels,
     IReadOnlyList<Rectangle> VerticalBands);
+
+internal sealed record LiveTranslationMotionProjection(LiveTranslationRegionWitness Witness,
+    IReadOnlyList<LiveTextObjectWitness> Objects, bool HasMovement);

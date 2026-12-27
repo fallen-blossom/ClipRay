@@ -9,26 +9,88 @@ public static class TranslationStatusText
     public const string LocalCompleted = "本地 LMT 翻译完成；未使用网络。";
 
     public static string FormatOverlayOutcome(TranslationRouteKind route,
-        ApplicationTranslationOutcome outcome, DeepSeekCostEstimate? costEstimate = null)
+        ApplicationTranslationOutcome outcome, DeepSeekCostEstimate? costEstimate = null,
+        string interfaceLanguage = "zh-CN")
     {
-        var provider = route == TranslationRouteKind.Machine ? "本地机翻"
+        var english = interfaceLanguage == "en";
+        string Text(string chinese, string englishText) => english ? englishText : chinese;
+        var provider = route == TranslationRouteKind.Machine ? Text("本地机翻", "Local machine translation")
             : route is TranslationRouteKind.DeepSeekFlash or TranslationRouteKind.DeepSeekPro ? "DeepSeek" : "本地 LMT";
+        if (english && route == TranslationRouteKind.LocalLmt) provider = "Local LMT";
         var failures = outcome.Results.Count(static result => !result.IsSuccess);
         var layoutFailures = outcome.LayoutRejections?.Count(static rejection =>
-            rejection.Reason != "identity-pixels-preserved") ?? 0;
+            rejection.Reason != "identity-pixels-preserved") ??
+            (outcome.Status == "layout-failed"
+                ? Math.Max(0, InPlaceLayoutService.CountRequiredOverlays(outcome.Regions, outcome.Results) - outcome.LayoutItems.Count)
+                : 0);
         var preserved = Math.Max(0, outcome.Regions.Count - outcome.LayoutItems.Count - failures - layoutFailures);
         var complete = outcome.IsSuccess && failures == 0 && layoutFailures == 0;
-        var status = $"{(complete ? "翻译完成" : "翻译未完成")} · {provider}{FormatCompactCostEstimate(costEstimate)} · 已替换 {outcome.LayoutItems.Count} 处";
-        if (preserved > 0) status += $"，按规则保留 {preserved} 处";
-        if (failures > 0) status += $"，翻译失败 {failures} 处";
-        if (layoutFailures > 0) status += $"，排版未显示 {layoutFailures} 处";
+        var hasTranslation = outcome.Regions.Zip(outcome.Results).Any(static pair =>
+            pair.Second.IsSuccess && !string.IsNullOrWhiteSpace(pair.Second.Text)
+            && !string.Equals(pair.Second.Text.Trim(), pair.First.SourceText.Trim(), StringComparison.Ordinal));
+        var heading = complete ? Text("翻译完成", "Translation complete")
+            : hasTranslation ? Text("翻译部分完成", "Translation partially complete")
+            : Text("翻译失败", "Translation failed");
+        var cost = english && costEstimate is not null
+            ? $" · est. ¥{FormatCny(costEstimate.EstimatedCny)}"
+            : FormatCompactCostEstimate(costEstimate);
+        var status = $"{heading} · {provider}{cost}";
+        var failureCategories = CountProviderFailures(outcome.Results);
+        if (failureCategories.Count == 1)
+        {
+            var detail = failureCategories.Keys.Single() switch
+            {
+                "network" => Text("网络连接失败", "Network connection failed"),
+                "timeout" => Text("请求超时", "Request timed out"),
+                "credential" => Text("请检查 DeepSeek 凭据", "Check your DeepSeek credential"),
+                "rate-limit" => Text("请求频率受限", "Request rate limited"),
+                "balance" => Text("DeepSeek 账户余额不足", "Insufficient DeepSeek balance"),
+                "service" => Text("服务暂时不可用", "Service temporarily unavailable"),
+                "local-model" => Text("本地模型不可用", "Local model unavailable"),
+                "language-pair" => Text("本地机翻暂不支持此语对", "Language pair unavailable for local machine translation"),
+                "source-unchanged" => Text("服务返回了原文，未翻译的区域可重试", "The service returned the original text. Retry untranslated regions."),
+                "source-fragment" => Text("译文中仍有未翻译的词句，可重试", "Part of the text is still untranslated. Retry the affected regions."),
+                "target-missing" => Text("译文缺少目标语言内容", "Target language missing from response"),
+                "protected-changed" => Text("译文改动了受保护的内容", "Protected content was changed"),
+                "provider-response" => Text("服务返回的译文无效", "Invalid translation response"),
+                _ => null,
+            };
+            if (detail is not null) status += $" · {detail}";
+        }
+        if (outcome.LayoutItems.Count > 0) status += Text($" · 已替换 {outcome.LayoutItems.Count} 处", $" · {outcome.LayoutItems.Count} overlaid");
+        if (failures > 0) status += Text($" · 翻译失败 {failures} 处", $" · {failures} failed");
+        if (layoutFailures > 0) status += Text($" · 排版未显示 {layoutFailures} 处", $" · {layoutFailures} available as text");
+        if (preserved > 0) status += Text($" · 按规则保留 {preserved} 处", $" · {preserved} kept as source");
         if (outcome.LayoutItems.Any(static item => item.UnresolvedSourceStyleSpanCount > 0))
-            status += "，部分颜色或字号未能准确还原";
-        if (!complete) status += "；可切换模型重试，成功译文已保留。";
+            status += Text(" · 部分颜色或字号未能准确还原", " · Some colors or font sizes were approximated");
         if (outcome.ExecutionTrace is { RecoveredCount: > 0 } trace)
-            status += $" · 机翻兜底恢复 {trace.RecoveredCount} 处";
+            status += Text($" · 机翻兜底恢复 {trace.RecoveredCount} 处", $" · {trace.RecoveredCount} recovered locally");
         return status;
     }
+
+    internal static IReadOnlyDictionary<string, int> CountProviderFailures(IReadOnlyList<TranslationResult> results) =>
+        results.Where(static result => !result.IsSuccess)
+            .GroupBy(static result => FailureCategory(result.Status))
+            .ToDictionary(static group => group.Key, static group => group.Count(), StringComparer.Ordinal);
+
+    private static string FailureCategory(string status) => status switch
+    {
+        "DeepSeek returned the source text unchanged." => "source-unchanged",
+        VisualSourceRemainder.Failure => "source-fragment",
+        "DeepSeek returned text without target-language content." => "target-missing",
+        "DeepSeek changed protected translation content." => "protected-changed",
+        "network-failed" => "network",
+        "Translation timed out." or "Visual translation timed out; original text was retained." or "machine-worker-timeout" => "timeout",
+        "credential-missing" or "DeepSeek 请求失败（401：凭据无效或未授权）。" => "credential",
+        "DeepSeek 请求失败（402：账户余额不足）。" => "balance",
+        "DeepSeek 请求失败（429：请求频率受限，请稍后重试）。" => "rate-limit",
+        "DeepSeek 请求失败（500：服务端错误，请稍后重试）。" or "DeepSeek 请求失败（503：服务繁忙，请稍后重试）。" => "service",
+        "Local LMT model is unavailable or failed verification." or "machine-component-unavailable" => "local-model",
+        "machine-language-pair-unavailable" => "language-pair",
+        "translation-count-mismatch" or "DeepSeek returned an invalid translation block response."
+            or "DeepSeek returned no translation blocks." or "DeepSeek response was truncated at the output limit." => "provider-response",
+        _ => "translation-failed",
+    };
 
     public static string FormatOverlayCompletion(
         bool isDeepSeek,
@@ -140,6 +202,7 @@ public static class TranslationStatusText
             TranslationDiagnosticKind.EmptyTranslation => "本地模型未返回译文",
             TranslationDiagnosticKind.OutputTooLong => "本地模型返回内容超出安全长度",
             TranslationDiagnosticKind.PromptEcho => "本地模型返回了提示内容",
+            TranslationDiagnosticKind.SourcePhraseUntranslated => "部分词句未翻译",
             TranslationDiagnosticKind.SourceUnchanged => "返回未翻译原文",
             TranslationDiagnosticKind.SourceLanguageOnly => "仍主要为源语言",
             TranslationDiagnosticKind.MissingTargetLanguage => "缺少目标语言内容",
@@ -182,6 +245,7 @@ public static class TranslationStatusText
             "DeepSeek changed protected translation content." => "DeepSeek 改动了受保护内容，已拒绝该译文。",
             "DeepSeek added text around protected-only content." => "DeepSeek 在只应保留的内容周围添加了文字，已拒绝该译文。",
             "DeepSeek returned an unreadable display name." => "DeepSeek 未将显示名称转换为可读形式。",
+            VisualSourceRemainder.Failure => "DeepSeek 返回的译文中仍有未翻译的词句。",
             "DeepSeek returned the source text unchanged." => "DeepSeek 返回了未翻译的原文。",
             "DeepSeek returned text without target-language content." => "DeepSeek 返回的译文缺少目标语言内容。",
             "DeepSeek returned no translation blocks." => "DeepSeek 未返回可用译文。",

@@ -8,4 +8,5 @@
   <ItemGroup>
     <ProjectReference Include="../../src/ClipRay.App/ClipRay.App.csproj" />
   </ItemGroup>
+  <Import Project="../FixtureAssets.targets" />
 </Project>

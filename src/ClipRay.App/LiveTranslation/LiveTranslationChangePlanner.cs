@@ -10,6 +10,8 @@ internal sealed record LiveTranslationChangePlan(
 
 public static class LiveTranslationChangePlanner
 {
+    private static readonly LiveTranslationChangePlan NoChange = new([], false);
+
     public static IReadOnlyList<Rectangle> Plan(Bitmap before, Bitmap current,
         IReadOnlyList<VisualTextRegion> paragraphs) => Plan(new LiveTranslationPixelSnapshot(before),new LiveTranslationPixelSnapshot(current),paragraphs);
 
@@ -20,12 +22,15 @@ public static class LiveTranslationChangePlanner
     internal static LiveTranslationChangePlan Analyze(LiveTranslationPixelSnapshot before,
         LiveTranslationPixelSnapshot current, IReadOnlyList<VisualTextRegion> paragraphs)
     {
+        if (before.HasSamePixels(current)) return NoChange;
+        var dirtyTiles = before.ChangedTiles(current, ignoreBackgroundShifts: true);
+        if (dirtyTiles.Count == 0) return NoChange;
+
         var image=new Rectangle(0,0,current.Width,current.Height);
         var paragraphBounds = paragraphs.Select(paragraph => Rectangle.FromLTRB(
             (int)Math.Floor(paragraph.Bounds.Left),(int)Math.Floor(paragraph.Bounds.Top),
             (int)Math.Ceiling(paragraph.Bounds.Right),(int)Math.Ceiling(paragraph.Bounds.Bottom)))
             .Where(bounds => bounds.Width > 0 && bounds.Height > 0).ToArray();
-        var dirtyTiles = before.ChangedTiles(current, ignoreBackgroundShifts: true).ToArray();
         var evidence = before.MeasureChanges(current, dirtyTiles);
         if (IsCaretBlink(evidence, paragraphBounds, image))
             return new([], false, true);

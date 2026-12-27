@@ -17,6 +17,9 @@ internal static partial class BackgroundTask4Tests
             ("credential-failures", CredentialFailures),
             ("settings-credentials", SettingsCredentials),
             ("settings-credential-failures", SettingsCredentialFailures),
+            ("settings-status-read-failures", SettingsStatusReadFailures),
+            ("settings-connection-supersession", SettingsConnectionSupersession),
+            ("cleanup-schedule-repair", CleanupScheduleRepair),
             ("output-maintenance", OutputMaintenance),
             ("hotkey-apply", HotkeyApply),
             ("draft-close", DraftClose),
@@ -106,9 +109,12 @@ internal static partial class BackgroundTask4Tests
         internal readonly Dictionary<string, string> Values = [];
         internal Func<string, bool>? FailWrite;
         internal Func<string, bool>? FailDelete;
+        internal bool FailList;
         public void Write(string target, string value) { if (FailWrite?.Invoke(target) == true) throw new IOException("synthetic write"); Values[target] = value; }
         public string? Read(string target) => Values.GetValueOrDefault(target);
         public void Delete(string target) { if (FailDelete?.Invoke(target) == true) throw new IOException("synthetic delete"); Values.Remove(target); }
-        public IEnumerable<string> ListTargets(string prefix) => Values.Keys.Where(k => k.StartsWith(prefix)).ToArray();
+        public IEnumerable<string> ListTargets(string prefix) => FailList
+            ? throw new IOException("synthetic credential status read failure")
+            : Values.Keys.Where(k => k.StartsWith(prefix)).ToArray();
     }
 }

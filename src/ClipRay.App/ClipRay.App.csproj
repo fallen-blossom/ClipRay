@@ -5,6 +5,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="PdfPig" Version="[0.1.16]" />
     <PackageReference Include="NAudio.Wasapi" Version="2.3.0" />
     <PackageReference Include="RapidOcrNet" Version="[3.0.0]" GeneratePathProperty="true" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
@@ -42,6 +43,7 @@
     <Content Include="Assets\ClipRay-v2.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\..\THIRD_PARTY_NOTICES.md" Link="THIRD_PARTY_NOTICES.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\..\licenses\mort-MIT.txt" Link="licenses\mort-MIT.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\licenses\umi-ocr-MIT.txt" Link="licenses\umi-ocr-MIT.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\..\docs\ClipRay-使用教程.html" Link="docs\ClipRay-使用教程.html" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\..\docs\release\RELEASE-NOTES.zh-CN.md" Link="docs\release\RELEASE-NOTES.zh-CN.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\..\docs\testing\settings-tray-cleanup-2026-10-26.md" Link="docs\testing\settings-tray-cleanup-2026-10-26.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="Exists('..\..\docs\testing\settings-tray-cleanup-2026-10-26.md') and '$(ClipRayIncludeInternalDocs)' != 'false'" />

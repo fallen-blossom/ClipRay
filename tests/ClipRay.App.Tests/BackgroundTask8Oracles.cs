@@ -125,13 +125,13 @@ internal static partial class BackgroundTask8Tests
     private sealed class OverlayFixture:IDisposable
     {
         internal readonly Bitmap Original;internal readonly SelectionOverlayWindow Overlay;
-        internal OverlayFixture(IUiElementCandidateSource? elements=null,int width=100,int height=80)
+        internal OverlayFixture(IUiElementCandidateSource? elements=null,int width=100,int height=80,IWindowCandidateSource? windows=null)
         {
             var app=System.Windows.Application.Current??new System.Windows.Application();app.ShutdownMode=System.Windows.ShutdownMode.OnExplicitShutdown;
             app.Resources["AppFont"]=new System.Windows.Media.FontFamily("Segoe UI");
             Original=Source(width,height);
             Overlay=new(new CapturedFrame(new Bitmap(Original),new Rectangle(0,0,width,height)),new(10,10,width-20,height-20),
-                clipboardTextSink:new NoClipboard(),windowCandidateSource:new FakeWindows(width,height),uiElementCandidateSource:elements??new FakeElements());
+                clipboardTextSink:new NoClipboard(),windowCandidateSource:windows??new FakeWindows(width,height),uiElementCandidateSource:elements??new FakeElements());
             Overlay.SnapQueryDelay=_=>Task.CompletedTask;
         }
         public void Dispose(){Overlay.Close();Original.Dispose();}
@@ -199,7 +199,7 @@ internal static partial class BackgroundTask8Tests
         var scheduler=new UiQueryScheduler();using var hold=new ManualResetEventSlim();var entered=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var f=new OverlayFixture(new FakeElements(()=>{entered.TrySetResult();hold.Wait();return [new(20,20,20,20)];}));
         f.Overlay.SnapQueryScheduler=scheduler;f.Overlay.SnapQueryBudget=TimeSpan.FromMilliseconds(30);
-        Set(f.Overlay,"_windowHandle",new IntPtr(99));Set(f.Overlay,"_selection",default(PixelRect));Set(f.Overlay,"_snapDetectionMode",SnapDetectionMode.ElementFirst);
+        Set(f.Overlay,"_windowHandle",new IntPtr(99));Set(f.Overlay,"_selection",default(PixelRect));f.Overlay.ReadModifiers=()=>System.Windows.Input.ModifierKeys.Control;
         Invoke(f.Overlay,"UpdateSnapProposal",new PixelPoint(30,30));await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
         try
         {await Task.Delay(60);Check(Field<PixelRect>(f.Overlay,"_selection")==new PixelRect(0,0,100,80),"Deadline discarded instant window fallback.");

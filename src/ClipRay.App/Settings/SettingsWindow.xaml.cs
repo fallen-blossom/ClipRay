@@ -46,10 +46,12 @@ public partial class SettingsWindow : Window
     private bool _lastApplyInterfaceOnly;
     private bool _outputDirectoriesEdited;
     private CleanupRunStatus? _lastCleanupRun;
+    private bool _cleanupRunStatusAvailable;
     private CleanupScheduleRegistrationStatus? _lastCleanupSchedule;
-    private bool _lastStartupEnabled;
+    private bool? _lastStartupEnabled;
     private DeepSeekCostSummary? _lastCostSummary;
     private string? _credentialSuffix;
+    private bool _credentialStatusAvailable;
     private string _localStatusChinese = "离线短进程，不开放端口";
     private string _localStatusEnglish = "Offline process; no listening port";
     private ComboBoxItem? _nonMachineTranslationTarget;
@@ -104,7 +106,6 @@ public partial class SettingsWindow : Window
         _lastCostSummary = deepSeekCostSummary;
         LoadControls();
         InitializeDevelopmentLocalModels();
-        RefreshCredentials();
         InterfaceLanguageBox.SelectedIndex = _settings.InterfaceLanguageFollowsWindows
             ? 0 : AppInterfaceLanguage.Normalize(_settings.InterfaceLanguage) == "en" ? 2 : 1;
         _savedNonLanguageDraft = BuildNonLanguageDraftFingerprint();
@@ -112,8 +113,14 @@ public partial class SettingsWindow : Window
         _draftState = new SettingsDraftState(BuildDraftFingerprint());
         WireDraftChangeTracking();
         UpdatePrimaryActionState();
-        if (!string.IsNullOrWhiteSpace(loadWarning))
-            ShowStatus(SettingsLoadWarningText.ForInterface(loadWarning, _settings.InterfaceLanguage), success: false);
+        var runtimeStatusRead = RefreshRuntimeData(includeCostSummary: false);
+        var warnings = new[]
+        {
+            string.IsNullOrWhiteSpace(loadWarning) ? null : SettingsLoadWarningText.ForInterface(loadWarning, _settings.InterfaceLanguage),
+            runtimeStatusRead ? null : RuntimeStatusRefreshWarning(),
+        };
+        var warning = string.Join(" ", warnings.Where(message => message is not null));
+        if (warning.Length > 0) ShowStatus(warning, success: false);
         Loaded += (_, _) => StartSignatureMotion();
         Closing += SettingsClosing;
         Closed += (_, _) =>
@@ -126,6 +133,7 @@ public partial class SettingsWindow : Window
     public event EventHandler<AppSettings>? SettingsApplied;
 
     public event EventHandler<bool>? HotkeyCaptureFocusChanged;
+    internal event EventHandler? CleanupScheduleRepaired;
 
     internal void SettingsClosing(object? sender, System.ComponentModel.CancelEventArgs args) =>
         args.Cancel = !TryPrepareDraftClose();
@@ -158,6 +166,14 @@ public partial class SettingsWindow : Window
     }
     private bool CanDeliverConnection(UiOperation? operation) => !_connectionDeliveryClosed
         && (operation is null || _connectionOperations.IsCurrent(operation.Value.Version));
+
+    private UiOperation BeginConnectionOperation(System.Windows.Controls.Button activeButton)
+    {
+        var operation = _connectionOperations.Begin();
+        SaveCredentialButton.IsEnabled = !ReferenceEquals(activeButton, SaveCredentialButton);
+        TestProviderButton.IsEnabled = !ReferenceEquals(activeButton, TestProviderButton);
+        return operation;
+    }
     internal void ReportExitWarning(string message) => ShowStatus(message, success: false);
     internal void ReportHotkeyRegistration(HotkeyRegistrationResult result)
     {
@@ -206,7 +222,6 @@ public partial class SettingsWindow : Window
         SelectComboValue(CleanupFrequencyBox, CleanupFrequencyDisplay(_settings.CleanupScheduleFrequency));
         SelectComboValue(CleanupWeeklyDayBox, CleanupWeeklyDayDisplay(_settings.CleanupWeeklyDay));
         UpdateCleanupFrequencyVisibility();
-        RefreshCleanupStatus();
         SetHotkeyValue(RegionHotkeyBox, _settings.RegionCaptureHotkey);
         SetHotkeyValue(RegionSecondaryHotkeyBox, _settings.RegionCaptureSecondaryHotkey);
         SetHotkeyValue(CurrentHotkeyBox, _settings.CurrentScreenHotkey);
@@ -257,15 +272,6 @@ public partial class SettingsWindow : Window
         try
         {
             SaveSettingsDraft();
-            if (!_lastApplyInterfaceOnly) RefreshRuntimeData();
-            if (_hotkeyRegistration.Failures.Count == 0)
-                ShowStatus(Ui("设置已保存并立即生效。", "Settings saved and applied."), success: true);
-            else
-            {
-                ShowStatus(Ui("设置已保存；", "Settings saved; ") + HotkeyRegistrationWarning(), success: false);
-                _showingHotkeyFailureStatus = true;
-            }
-            return true;
         }
         catch (Exception exception)
         {
@@ -273,6 +279,29 @@ public partial class SettingsWindow : Window
                 "Could not apply settings. Review the values and try again."), success: false);
             return false;
         }
+
+        try
+        {
+            SettingsApplied?.Invoke(this, _settings);
+            ApplyInterfaceLanguage();
+        }
+        catch
+        {
+            UpdatePrimaryActionState();
+            ShowStatus(Ui("设置已保存。部分设置未能应用，请重新启动 ClipRay。",
+                "Settings saved. Some preferences could not be applied. Restart ClipRay to apply them."), success: false);
+            return true;
+        }
+
+        var runtimeStatusRead = _lastApplyInterfaceOnly || RefreshRuntimeData();
+        var hotkeysApplied = _hotkeyRegistration.Failures.Count == 0;
+        var message = hotkeysApplied
+            ? Ui("设置已保存并立即生效。", "Settings saved and applied.")
+            : Ui("设置已保存。", "Settings saved. ") + HotkeyRegistrationWarning();
+        if (!runtimeStatusRead) message += " " + RuntimeStatusRefreshWarning();
+        ShowStatus(message, success: hotkeysApplied && runtimeStatusRead);
+        _showingHotkeyFailureStatus = !hotkeysApplied && runtimeStatusRead;
+        return true;
     }
 
     private void SaveSettingsDraft()
@@ -280,8 +309,6 @@ public partial class SettingsWindow : Window
         ApplyCurrentSettings();
         _draftState?.MarkSaved(BuildDraftFingerprint());
         _savedNonLanguageDraft = BuildNonLanguageDraftFingerprint();
-        ApplyInterfaceLanguage();
-        UpdatePrimaryActionState();
     }
 
     private void SettingsWindow_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -313,30 +340,30 @@ public partial class SettingsWindow : Window
         return true;
     }
 
-    private bool TryRefreshRuntimeData()
+    private string RuntimeStatusRefreshWarning() => Ui("部分运行状态未能读取，请点“刷新状态”重试。",
+        "Some runtime statuses could not be read. Choose Refresh status to try again.");
+
+    private void TryRefreshRuntimeData()
     {
-        try
-        {
-            RefreshRuntimeData();
+        if (RefreshRuntimeData())
             ShowInfoStatus(Ui("运行数据已刷新。DeepSeek 费用、清理状态和凭据列表均为最新状态。",
                 "Runtime data refreshed: DeepSeek costs, cleanup status and credentials are up to date."));
-            return true;
-        }
-        catch (Exception exception)
-        {
-            ShowStatus(Ui($"无法刷新运行数据：{exception.Message}", "Could not refresh runtime data. Try again."), success: false);
-            return false;
-        }
+        else
+            ShowStatus(RuntimeStatusRefreshWarning(), success: false);
     }
 
-    private void RefreshRuntimeData()
+    private bool RefreshRuntimeData(bool includeCostSummary = true)
     {
-        var summary = _loadDeepSeekCostSummary();
-        _lastCostSummary = summary;
-        RenderCostSummary();
-        RefreshCleanupStatus();
-        RefreshCredentials();
+        if (includeCostSummary)
+        {
+            try { _lastCostSummary = _loadDeepSeekCostSummary(); }
+            catch { _lastCostSummary = null; }
+            RenderCostSummary();
+        }
+        var cleanupStatusRead = RefreshCleanupStatus();
+        var credentialsRead = RefreshCredentials();
         RenderHotkeyRegistration();
+        return _lastCostSummary is not null && cleanupStatusRead && credentialsRead;
     }
 
     private async void SaveCredential_Click(object sender, RoutedEventArgs e)
@@ -355,8 +382,7 @@ public partial class SettingsWindow : Window
             const string provider = "DeepSeek";
             var candidate = CredentialValueBox.Password;
             CredentialSecretPolicy.ValidateCandidate(provider, candidate);
-            operation = _connectionOperations.Begin();
-            SaveCredentialButton.IsEnabled = false;
+            operation = BeginConnectionOperation(SaveCredentialButton);
             ShowInfoStatus(Ui("正在验证候选凭据；验证成功前不会保存或替换。",
                 "Checking the new credential; the saved key will stay unchanged until verification succeeds."));
             var verified = await _connectionTester.TestCandidateAsync(
@@ -376,9 +402,8 @@ public partial class SettingsWindow : Window
             _selectedCredentialName = name;
             ObserveSettingsDraft();
             CredentialValueBox.Clear();
-            RefreshCredentials();
-            ShowStatus(Ui("凭据已验证并安全保存；API Key 输入框已清空。",
-                "Credential verified and saved; the API key field was cleared."), success: true);
+            ShowCredentialCommitStatus(Ui("凭据已验证并保存，API Key 输入框已清空。",
+                "Credential verified and saved. The API key field was cleared."));
         }
         catch (OperationCanceledException)
         {
@@ -404,7 +429,6 @@ public partial class SettingsWindow : Window
         try
         {
             var name = _selectedCredentialName ?? CredentialVault.FixedDeepSeekSlot;
-            _connectionOperations.CancelPending();
             var confirmed = CredentialDeletionPolicy.Confirm(name, CredentialDeletionConfirmation ?? ((message, title) =>
                 System.Windows.MessageBox.Show(
                     this,
@@ -415,18 +439,27 @@ public partial class SettingsWindow : Window
                     MessageBoxResult.No) == MessageBoxResult.Yes), _settings.InterfaceLanguage);
             if (!confirmed || _connectionDeliveryClosed) return;
 
+            _connectionOperations.CancelPending();
+            SaveCredentialButton.IsEnabled = true;
+            TestProviderButton.IsEnabled = true;
             _credentialVault.Delete(name);
             // Clearing a selected legacy slot must not silently select a different
             // existing fixed slot. The next import/verification still targets B.
             CredentialValueBox.Clear();
-            RefreshCredentials();
-            ShowStatus(CredentialDeletionPolicy.Success(name, _settings.InterfaceLanguage), success: true);
+            ShowCredentialCommitStatus(CredentialDeletionPolicy.Success(name, _settings.InterfaceLanguage));
         }
         catch (Exception exception)
         {
             if (_connectionDeliveryClosed) return;
             ShowStatus(Ui($"无法删除凭据：{exception.Message}", "Could not delete the local credential."), success: false);
         }
+    }
+
+    private void ShowCredentialCommitStatus(string message)
+    {
+        var statusRead = RefreshCredentials();
+        if (!statusRead) message += " " + RuntimeStatusRefreshWarning();
+        ShowStatus(message, success: statusRead);
     }
 
     private void ResetDeepSeekCost_Click(object sender, RoutedEventArgs e)
@@ -474,7 +507,7 @@ public partial class SettingsWindow : Window
                 NullIfWhiteSpace(LocalLmtModelPathBox.Text), LocalTrialInputBox.Text);
             var credential = _selectedCredentialName ?? CredentialVault.FixedDeepSeekSlot;
             var model = SelectedValue(ModelBox);
-            operation = _connectionOperations.Begin();
+            operation = BeginConnectionOperation(TestProviderButton);
             if (provider is "Local LMT" or "Machine")
             {
                 LocalTrialResultBox.Clear();
@@ -483,7 +516,6 @@ public partial class SettingsWindow : Window
             ShowInfoStatus(provider is "Local LMT" or "Machine"
                 ? Ui("正在验证本地模型并试译…", "Validating the local model and testing translation…")
                 : Ui("正在测试 DeepSeek 连接…", "Testing the DeepSeek connection…"));
-            TestProviderButton.IsEnabled = false;
             var result = await SettingsProviderTestRouter.TestAsync(
                 provider,
                 token => _localProviderDraftTest is { } testDraft ? testDraft(trial, token) : _localProviderTest(trial.Text, token),
@@ -1071,6 +1103,7 @@ public partial class SettingsWindow : Window
         RefreshSettingsButton.ToolTip = save
             ? Ui("先保存当前修改，再刷新状态", "Save your changes before refreshing status")
             : Ui("刷新费用、清理状态和凭据列表", "Refresh costs, cleanup status and credentials");
+        UpdateCleanupRepairAction();
         var pending = Ui("有未保存的更改。", "You have unsaved changes.");
         if (save && (StatusPanel.Opacity == 0 || StatusText.Text == Ui("设置已保存并立即生效。", "Settings saved and applied.")
             || StatusText.Text == Ui("没有未保存的更改。", "No unsaved changes.")))
@@ -1080,26 +1113,74 @@ public partial class SettingsWindow : Window
         System.Windows.Automation.AutomationProperties.SetName(SaveSettingsButton, SaveSettingsButton.Content.ToString()!);
     }
 
-    private void RefreshCleanupStatus()
+    private bool RefreshCleanupStatus()
     {
-        _lastCleanupRun = _environment.LoadCleanupRun();
-        _lastCleanupSchedule = _loadCleanupScheduleStatus();
-        _lastStartupEnabled = _loadStartupStatus();
+        try
+        {
+            _lastCleanupRun = _environment.LoadCleanupRun();
+            _cleanupRunStatusAvailable = true;
+        }
+        catch
+        {
+            _lastCleanupRun = null;
+            _cleanupRunStatusAvailable = false;
+        }
+        try { _lastCleanupSchedule = _loadCleanupScheduleStatus(); }
+        catch (Exception error) { _lastCleanupSchedule = new(CleanupScheduleRegistrationState.Unavailable, error.HResult); }
+        try { _lastStartupEnabled = _loadStartupStatus(); }
+        catch { _lastStartupEnabled = null; }
         RenderCleanupStatus();
+        return _cleanupRunStatusAvailable && _lastCleanupSchedule.State != CleanupScheduleRegistrationState.Unavailable
+            && _lastStartupEnabled.HasValue;
     }
 
     private void RenderCleanupStatus()
     {
-        if (_lastCleanupSchedule is null) return;
-        CleanupLastRunText.Text = CleanupRunStatusFormatter.Format(_lastCleanupRun, interfaceLanguage: _settings.InterfaceLanguage);
-        CleanupReasonsText.Text = CleanupRunStatusFormatter.FormatReasons(_lastCleanupRun, _settings.InterfaceLanguage);
+        CleanupLastRunText.Text = _cleanupRunStatusAvailable
+            ? CleanupRunStatusFormatter.Format(_lastCleanupRun, interfaceLanguage: _settings.InterfaceLanguage)
+            : Ui("无法读取最近清理结果", "Could not read the last cleanup result");
+        CleanupReasonsText.Text = _cleanupRunStatusAvailable
+            ? CleanupRunStatusFormatter.FormatReasons(_lastCleanupRun, _settings.InterfaceLanguage)
+            : CleanupLastRunText.Text;
         CleanupLastRunText.ToolTip = CleanupReasonsText.Text;
-        CleanupScheduleStateText.Text = CleanupScheduleStatusFormatter.Format(
-            _settings.CleanupScheduleEnabled,
-            _lastCleanupSchedule, _settings.InterfaceLanguage);
-        StartupStateText.Text = StartupStatusFormatter.Format(
-            _settings.StartWithWindows,
-            _lastStartupEnabled, _settings.InterfaceLanguage);
+        CleanupScheduleStateText.Text = _lastCleanupSchedule is { } cleanupSchedule
+            ? CleanupScheduleStatusFormatter.Format(_settings.CleanupScheduleEnabled, cleanupSchedule, _settings.InterfaceLanguage)
+            : Ui("无法读取自动清理计划", "Could not read the cleanup schedule");
+        StartupStateText.Text = _lastStartupEnabled is bool startupEnabled
+            ? StartupStatusFormatter.Format(_settings.StartWithWindows, startupEnabled, _settings.InterfaceLanguage)
+            : Ui("无法读取登录启动状态", "Could not read startup status");
+        UpdateCleanupRepairAction();
+    }
+
+    private void UpdateCleanupRepairAction()
+    {
+        var needsRepair = NeedsCleanupScheduleRepair;
+        RepairCleanupScheduleButton.Visibility = needsRepair ? Visibility.Visible : Visibility.Collapsed;
+        RepairCleanupScheduleButton.IsEnabled = needsRepair && !HasPendingSettingsDraft;
+        RepairCleanupScheduleButton.ToolTip = HasPendingSettingsDraft
+            ? Ui("请先保存修改，再修复计划", "Save your changes before repairing the schedule")
+            : Ui("根据已保存的设置修复计划", "Repair the schedule using your saved settings");
+        ToolTipService.SetShowOnDisabled(RepairCleanupScheduleButton, true);
+    }
+
+    private bool NeedsCleanupScheduleRepair => _settings.CleanupScheduleEnabled
+        && _lastCleanupSchedule?.State is CleanupScheduleRegistrationState.Missing or CleanupScheduleRegistrationState.Mismatched;
+
+    private void RepairCleanupSchedule_Click(object sender, RoutedEventArgs e)
+    {
+        if (!NeedsCleanupScheduleRepair || HasPendingSettingsDraft) return;
+
+        var warning = _applyCoordinator.RepairCleanupSchedule(_settings);
+        RefreshCleanupStatus();
+        if (_lastCleanupSchedule?.State == CleanupScheduleRegistrationState.Registered)
+        {
+            CleanupScheduleRepaired?.Invoke(this, EventArgs.Empty);
+            ShowStatus(Ui("自动清理计划已修复。", "Scheduled cleanup repaired."), success: true);
+            return;
+        }
+
+        ShowStatus(warning is not null ? SettingsLoadWarningText.ForInterface(warning, _settings.InterfaceLanguage)
+            : Ui("还无法确认自动清理计划已修复，请刷新状态。", "Schedule repair could not be confirmed. Refresh status to check."), success: false);
     }
 
     private void ApplyCurrentSettings()
@@ -1116,7 +1197,6 @@ public partial class SettingsWindow : Window
             _applyCoordinator.Apply(_settings, languageOnly);
             _lastApplyInterfaceOnly = true;
             _settings = languageOnly;
-            SettingsApplied?.Invoke(this, languageOnly);
             return;
         }
         _lastApplyInterfaceOnly = false;
@@ -1179,7 +1259,6 @@ public partial class SettingsWindow : Window
         _applyCoordinator.Apply(_settings, updated);
         _settings = updated;
         _outputDirectoriesEdited = false;
-        SettingsApplied?.Invoke(this, updated);
     }
 
     private void SetHotkeyValue(System.Windows.Controls.TextBox box, GlobalHotkey? hotkey)
@@ -1216,24 +1295,41 @@ public partial class SettingsWindow : Window
 
     private void RenderCostSummary()
     {
-        if (_lastCostSummary is null) return;
+        if (_lastCostSummary is null)
+        {
+            DeepSeekCostSummaryText.Text = Ui("无法读取费用统计", "Could not read cost statistics");
+            DeepSeekCostSummaryDetailText.Text = "";
+            return;
+        }
         DeepSeekCostSummaryText.Text = DeepSeekCostSummaryFormatter.Format(_lastCostSummary, _settings.InterfaceLanguage);
         DeepSeekCostSummaryDetailText.Text = DeepSeekCostSummaryFormatter.Detail(_lastCostSummary, interfaceLanguage: _settings.InterfaceLanguage);
     }
 
-    private void RefreshCredentials()
+    private bool RefreshCredentials()
     {
-        var slot = _credentialVault.List().FirstOrDefault(item =>
-            string.Equals(item.Name, _selectedCredentialName ?? CredentialVault.FixedDeepSeekSlot, StringComparison.OrdinalIgnoreCase));
-        _credentialSuffix = slot?.MaskedSuffix;
+        try
+        {
+            var slot = _credentialVault.List().FirstOrDefault(item =>
+                string.Equals(item.Name, _selectedCredentialName ?? CredentialVault.FixedDeepSeekSlot, StringComparison.OrdinalIgnoreCase));
+            _credentialSuffix = slot?.MaskedSuffix;
+            _credentialStatusAvailable = true;
+        }
+        catch
+        {
+            _credentialSuffix = null;
+            _credentialStatusAvailable = false;
+        }
         RenderCredentialStatus();
+        return _credentialStatusAvailable;
     }
 
     private void RenderCredentialStatus()
     {
         var name = _selectedCredentialName ?? CredentialVault.FixedDeepSeekSlot;
         var fixedSlot = string.Equals(name, CredentialVault.FixedDeepSeekSlot, StringComparison.OrdinalIgnoreCase);
-        CredentialSlotStatusText.Text = _credentialSuffix is null
+        CredentialSlotStatusText.Text = !_credentialStatusAvailable
+            ? Ui("无法读取本机凭据状态", "Could not read local credential status")
+            : _credentialSuffix is null
             ? fixedSlot ? Ui("固定本机凭据槽：未保存", "Local credential slot: empty")
                 : Ui($"当前本机凭据（{name}）：未保存", $"Selected local credential ({name}): empty")
             : fixedSlot ? Ui($"固定本机凭据槽：已保存（{_credentialSuffix}）", $"Local credential slot: saved ({_credentialSuffix})")

@@ -13,5 +13,13 @@ public sealed class CapturedFrame(
 
     public bool HasSystemCaptureFeedback { get; } = hasSystemCaptureFeedback;
 
-    public void Dispose() => Bitmap.Dispose();
+    // A frame backed by a native pixel buffer keeps that storage alive until
+    // GDI+ releases the bitmap, even when the native preview closes first.
+    internal IDisposable? PixelOwner { private get; init; }
+
+    public void Dispose()
+    {
+        Bitmap.Dispose();
+        PixelOwner?.Dispose();
+    }
 }

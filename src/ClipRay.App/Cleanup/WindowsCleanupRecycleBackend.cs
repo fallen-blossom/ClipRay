@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 
 namespace ClipRay.App.Cleanup;
 
-public interface ICleanupRecycleBackend { void RecycleFile(string path); }
+public interface ICleanupRecycleBackend { void RecycleDirectory(string path); }
 internal interface IRecycleOperation : IDisposable
 {
     int SetFlags(uint flags);
@@ -19,11 +19,9 @@ public sealed class WindowsCleanupRecycleBackend : ICleanupRecycleBackend
     private readonly Func<IRecycleOperation> _factory;
     public WindowsCleanupRecycleBackend() : this(() => new ShellRecycleOperation()) { }
     internal WindowsCleanupRecycleBackend(Func<IRecycleOperation> factory) => _factory=factory;
-    public void RecycleFile(string path)=>Recycle(path,isDirectory:false);
-    internal void RecycleDirectory(string path)=>Recycle(path,isDirectory:true);
-    private void Recycle(string path,bool isDirectory)
+    public void RecycleDirectory(string path)
     {
-        if (!Path.IsPathFullyQualified(path) || !(isDirectory?Directory.Exists(path):File.Exists(path)) || !CompletedOutputStore.IsOrdinaryPath(path))
+        if (!Path.IsPathFullyQualified(path) || !Directory.Exists(path) || !CompletedOutputStore.IsOrdinaryPath(path))
             throw new IOException("unsafe-recycle-path");
         if (new DriveInfo(Path.GetPathRoot(path)!).DriveType != DriveType.Fixed || !OperatingSystem.IsWindowsVersionAtLeast(6,2))
             throw new IOException("recycle-platform-unavailable");

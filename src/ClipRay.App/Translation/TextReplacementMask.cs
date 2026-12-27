@@ -11,18 +11,70 @@ public enum VisualSafetyConfidence
 }
 public sealed class TextMaskResult : IDisposable
 {
+    private Bitmap? _mask;
+    private readonly MaskPixels? _pixels;
+    private readonly Size _sourceSize;
+    private bool _disposed;
+
     public TextMaskResult(Bitmap mask, PixelRect bounds, VisualSafetyConfidence confidence)
     {
-        Mask = mask;
+        _mask = mask;
         Bounds = bounds;
         Confidence = confidence;
     }
 
-    public Bitmap Mask { get; }
+    internal TextMaskResult(Size sourceSize, MaskPixels pixels, PixelRect bounds, VisualSafetyConfidence confidence)
+    {
+        _sourceSize = sourceSize;
+        _pixels = pixels;
+        Bounds = bounds;
+        Confidence = confidence;
+    }
+
+    public Bitmap Mask
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_mask is not null) return _mask;
+            var bitmap = new Bitmap(_sourceSize.Width, _sourceSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                _pixels!.CopyTo(bitmap);
+                return _mask = bitmap;
+            }
+            catch
+            {
+                bitmap.Dispose();
+                throw;
+            }
+        }
+    }
+
+    internal bool Covers(int x, int y) => _mask is { } bitmap
+        ? bitmap.GetPixel(x, y).A != 0
+        : _pixels!.Contains(x, y);
+
     public PixelRect Bounds { get; }
     public VisualSafetyConfidence Confidence { get; }
 
-    public void Dispose() => Mask.Dispose();
+    public void Dispose()
+    {
+        _disposed = true;
+        _mask?.Dispose();
+    }
+}
+
+// Repair needs only local marks. Keep the original image-sized bitmap
+// available to consumers that read or edit TextMaskResult.Mask.
+internal sealed class MaskPixels(Rectangle area)
+{
+    private readonly int[] _argb = new int[checked(area.Width * area.Height)];
+
+    private int Index(int x, int y) => (y - area.Top) * area.Width + x - area.Left;
+    internal bool Contains(int x, int y) => area.Contains(x, y) && _argb[Index(x, y)] != 0;
+    internal void Mark(int x, int y) => _argb[Index(x, y)] = -1;
+    internal void CopyTo(Bitmap destination) => BitmapPixelRegion.WriteArgb(destination, area, _argb);
 }
 
 public static class TextReplacementMask
@@ -34,42 +86,59 @@ public static class TextReplacementMask
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(region);
-        var mask = new Bitmap(source.Width, source.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
         // CTC word intervals locate style spans; blank/time-step boundaries can
         // cut through real glyphs. Follow connected ink into the detected parent
         // line, while leaving isolated, unrecognized icons in word gaps alone.
-        var words = region.Lines.SelectMany(ReplacementWords).ToArray();
-        if (words.Length == 0)
+        var replacementLines = ReplacementLines(region).ToArray();
+        var words = replacementLines.SelectMany(ReplacementWords).ToArray();
+        var regionBounds = Clamp(region.Bounds, source);
+        MaskPixels CreateMask(IEnumerable<PixelRect> areas)
         {
-            var bounds = Clamp(region.Bounds, source);
-            if (region.Role == VisualTextRole.Control && !bounds.IsEmpty)
+            var combined = Rectangle.Empty;
+            foreach (var area in areas)
             {
-                for (var y = (int)bounds.Top; y < (int)bounds.Bottom; y++)
-                for (var x = (int)bounds.Left; x < (int)bounds.Right; x++)
-                {
-                    if (IsProtected(x, y, protectedNeighborBounds)) continue;
-                    mask.SetPixel(x, y, Color.FromArgb(255, 255, 255, 255));
-                }
-                return new TextMaskResult(mask, bounds, VisualSafetyConfidence.High);
+                var clamped = Clamp(area, source);
+                if (clamped.IsEmpty) continue;
+                var crop = new Rectangle((int)clamped.X, (int)clamped.Y, (int)clamped.Width, (int)clamped.Height);
+                combined = combined.IsEmpty ? crop : Rectangle.Union(combined, crop);
             }
-            return new TextMaskResult(mask, bounds, VisualSafetyConfidence.Low);
+            return new MaskPixels(combined);
         }
 
+        if (words.Length == 0)
+        {
+            var controlMask = CreateMask([regionBounds]);
+            if (region.Role == VisualTextRole.Control && !regionBounds.IsEmpty)
+            {
+                for (var y = (int)regionBounds.Top; y < (int)regionBounds.Bottom; y++)
+                for (var x = (int)regionBounds.Left; x < (int)regionBounds.Right; x++)
+                {
+                    if (IsProtected(x, y, protectedNeighborBounds)) continue;
+                    controlMask.Mark(x, y);
+                }
+                return new TextMaskResult(source.Size, controlMask, regionBounds, VisualSafetyConfidence.High);
+            }
+            return new TextMaskResult(source.Size, controlMask, regionBounds, VisualSafetyConfidence.Low);
+        }
+
+        var mask = CreateMask(words.Select(static word => word.Bounds));
         var marked = 0;
         foreach (var word in words)
         {
             var bounds = Clamp(word.Bounds, source);
             if (bounds.IsEmpty) continue;
-            var backing = SampleDominantRing(source, bounds);
+            var backing = SampleBacking(source, bounds);
             var left = (int)bounds.Left;
             var top = (int)bounds.Top;
             var right = (int)bounds.Right;
             var bottom = (int)bounds.Bottom;
+            var width = right - left;
+            var pixels = BitmapPixelRegion.ReadArgb(source, new Rectangle(left, top, width, bottom - top));
             var ink = new List<(int X, int Y)>();
             for (var y = top; y < bottom; y++)
             for (var x = left; x < right; x++)
             {
-                if (ColorDistance(source.GetPixel(x, y), backing) >= MinimumInkDistance)
+                if (ColorDistance(Color.FromArgb(pixels[(y - top) * width + x - left]), backing) >= MinimumInkDistance)
                 {
                     ink.Add((x, y));
                 }
@@ -86,9 +155,9 @@ public static class TextReplacementMask
                     var x = pixel.X + dx;
                     var y = pixel.Y + dy;
                     if (x < left || x >= right || y < top || y >= bottom) continue;
-                    if (IsProtected(x, y, protectedNeighborBounds)) continue;
-                    if (mask.GetPixel(x, y).A == 0) marked++;
-                    mask.SetPixel(x, y, Color.FromArgb(255, 255, 255, 255));
+                    if (mask.Contains(x, y) || IsProtected(x, y, protectedNeighborBounds)) continue;
+                    mask.Mark(x, y);
+                    marked++;
                 }
             }
         }
@@ -96,15 +165,17 @@ public static class TextReplacementMask
         if (marked == 0 && region.Role == VisualTextRole.Control)
         {
             // A failed parent-line seed cannot authorize clearing its gaps.
-            foreach (var word in region.Lines.SelectMany(static line =>
-                ReplacementWords(line with { PrimaryRecognitionWords = [] })))
+            var fallbackWords = replacementLines.SelectMany(static line =>
+                ReplacementWords(line with { PrimaryRecognitionWords = [] })).ToArray();
+            mask = CreateMask(fallbackWords.Select(static word => word.Bounds));
+            foreach (var word in fallbackWords)
             {
                 var bounds = Clamp(word.Bounds, source);
                 for (var y = (int)bounds.Top; y < (int)bounds.Bottom; y++)
                 for (var x = (int)bounds.Left; x < (int)bounds.Right; x++)
                 {
                     if (IsProtected(x, y, protectedNeighborBounds)) continue;
-                    mask.SetPixel(x, y, Color.FromArgb(255, 255, 255, 255));
+                    mask.Mark(x, y);
                     marked++;
                 }
             }
@@ -115,42 +186,112 @@ public static class TextReplacementMask
             : region.Confidence == VisualStructureConfidence.Low
                 ? VisualSafetyConfidence.Medium
                 : VisualSafetyConfidence.High;
-        return new TextMaskResult(mask, Clamp(region.Bounds, source), confidence);
+        return new TextMaskResult(source.Size, mask, regionBounds, confidence);
     }
 
-    private static Color SampleDominantRing(Bitmap source, PixelRect bounds)
+    private struct RingCluster
     {
-        var left = Math.Max(0, (int)Math.Floor(bounds.Left) - 2);
-        var top = Math.Max(0, (int)Math.Floor(bounds.Top) - 2);
-        var right = Math.Min(source.Width, (int)Math.Ceiling(bounds.Right) + 2);
-        var bottom = Math.Min(source.Height, (int)Math.Ceiling(bounds.Bottom) + 2);
-        var innerLeft = (int)Math.Floor(bounds.Left);
-        var innerTop = (int)Math.Floor(bounds.Top);
-        var innerRight = (int)Math.Ceiling(bounds.Right);
-        var innerBottom = (int)Math.Ceiling(bounds.Bottom);
-        var samples = new List<Color>();
+        internal int Count, First;
+        internal long Red, Green, Blue;
+    }
+
+    internal static Color SampleBacking(Bitmap source, PixelRect bounds)
+    {
+        var innerLeft = Math.Clamp((int)Math.Floor(bounds.Left), 0, source.Width);
+        var innerTop = Math.Clamp((int)Math.Floor(bounds.Top), 0, source.Height);
+        var innerRight = Math.Clamp((int)Math.Ceiling(bounds.Right), innerLeft, source.Width);
+        var innerBottom = Math.Clamp((int)Math.Ceiling(bounds.Bottom), innerTop, source.Height);
+        var left = Math.Max(0, innerLeft - 2);
+        var top = Math.Max(0, innerTop - 2);
+        var right = Math.Min(source.Width, innerRight + 2);
+        var bottom = Math.Min(source.Height, innerBottom + 2);
+        if (right <= left || bottom <= top) return Color.Black;
+        var area = Rectangle.FromLTRB(left, top, right, bottom);
+        var pixels = BitmapPixelRegion.ReadArgb(source, area);
+        Color At(int x, int y) => Color.FromArgb(pixels[(y - top) * area.Width + x - left]);
+
+        // Same 16-level channel bins, first-seen tie break and rounded mean as
+        // the original grouping. Keep sums instead of every Color and group.
+        const int channels = 0x00f0f0f0;
+        var ringBins = new Dictionary<int, RingCluster>();
+        var best = new RingCluster();
+        var votes = 0;
+        var majority = 0;
+        var offset = 0;
         for (var y = top; y < bottom; y++)
-        for (var x = left; x < right; x++)
+        for (var x = left; x < right; x++, offset++)
         {
-            if (x < innerLeft || x >= innerRight || y < innerTop || y >= innerBottom)
+            var argb = pixels[offset];
+            var key = argb & channels;
+            if (x >= innerLeft && x < innerRight && y >= innerTop && y < innerBottom)
             {
-                samples.Add(source.GetPixel(x, y));
+                // The interior must reach 65%. Any eligible fill is therefore
+                // the unique majority. Verify its actual count in a second pass.
+                if (votes == 0) majority = key;
+                votes += key == majority ? 1 : -1;
+                continue;
             }
+
+            ref var bin = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(ringBins, key, out var seen);
+            if (!seen) bin.First = offset;
+            bin.Count++;
+            bin.Red += (argb >> 16) & 255;
+            bin.Green += (argb >> 8) & 255;
+            bin.Blue += argb & 255;
+            if (bin.Count > best.Count || (bin.Count == best.Count && bin.First <= best.First)) best = bin;
         }
-        if (samples.Count == 0) return Color.Black;
-        var cluster = samples
-            .GroupBy(static color => (color.R / 16, color.G / 16, color.B / 16))
-            .OrderByDescending(static group => group.Count())
-            .First()
-            .ToArray();
-        return Color.FromArgb(
-            255,
-            (int)Math.Round(cluster.Average(static color => color.R)),
-            (int)Math.Round(cluster.Average(static color => color.G)),
-            (int)Math.Round(cluster.Average(static color => color.B)));
+        if (best.Count == 0) return Color.Black;
+        var ring = Color.FromArgb(255,
+            (int)Math.Round((double)best.Red / best.Count),
+            (int)Math.Round((double)best.Green / best.Count),
+            (int)Math.Round((double)best.Blue / best.Count));
+
+        // The page outside a rounded button can differ from its solid fill.
+        // Use the first pixel in the winning bin, including its original alpha.
+        if (votes == 0) return ring;
+        var count = 0;
+        var candidate = Color.Empty;
+        for (var y = innerTop; y < innerBottom; y++)
+        for (var x = innerLeft; x < innerRight; x++)
+        {
+            var pixel = pixels[(y - top) * area.Width + x - left];
+            if ((pixel & channels) != majority) continue;
+            if (++count > 1) continue;
+            candidate = Color.FromArgb(pixel);
+            if (Math.Max(candidate.R, Math.Max(candidate.G, candidate.B))
+                - Math.Min(candidate.R, Math.Min(candidate.G, candidate.B)) < 48
+                || ColorDistance(candidate, ring) < MinimumInkDistance) return ring;
+        }
+        if (count < (innerRight - innerLeft) * (innerBottom - innerTop) * .65) return ring;
+        var centerX = (innerLeft + innerRight - 1) / 2;
+        var centerY = (innerTop + innerBottom - 1) / 2;
+        var matches = 0;
+        if (ColorDistance(At(centerX, innerTop), candidate) < 24) matches++;
+        if (ColorDistance(At(centerX, innerBottom - 1), candidate) < 24) matches++;
+        if (ColorDistance(At(innerLeft, centerY), candidate) < 24) matches++;
+        if (ColorDistance(At(innerRight - 1, centerY), candidate) < 24) matches++;
+        return matches >= 3 ? candidate : ring;
     }
 
     private static string Compact(string text) => string.Concat(text.Where(static value => !char.IsWhiteSpace(value)));
+
+    private static IEnumerable<ClipRay.App.Ocr.OcrTextBlock> ReplacementLines(VisualTextRegion region)
+    {
+        if (region.SceneContainer is null || region.SourceSlots.Count == 0) return region.Lines;
+        // Cell normalization can split detector fragments or remove an icon.
+        // Use original detector/CTC evidence for pixel ownership, bounded by
+        // the physical text slot. Display normalization is not new OCR truth.
+        return region.SourceSlots.Where(slot => !slot.IsDecoration).Select(slot =>
+        {
+            var line = slot.SourceBlock;
+            var limit = line.SelectionBounds ?? region.Bounds;
+            var left = Math.Max(region.Bounds.Left, limit.Left);
+            var top = Math.Max(region.Bounds.Top, limit.Top);
+            var right = Math.Min(region.Bounds.Right, limit.Right);
+            var bottom = Math.Min(region.Bounds.Bottom, limit.Bottom);
+            return line with { SelectionBounds = new(left, top, Math.Max(0, right - left), Math.Max(0, bottom - top)) };
+        });
+    }
 
     private static IEnumerable<ClipRay.App.Ocr.OcrWord> ReplacementWords(ClipRay.App.Ocr.OcrTextBlock line)
     {
@@ -202,8 +343,12 @@ public static class TextReplacementMask
             for(var index=0;index<component.Count;index++)
             {
                 var current=component[index];
-                hasRecognizedInk |= recognized.Any(word=>current.X>=word.Bounds.Left && current.X<word.Bounds.Right
-                    && current.Y>=word.Bounds.Top && current.Y<word.Bounds.Bottom);
+                for (var i = 0; !hasRecognizedInk && i < recognized.Count; i++)
+                {
+                    var box = recognized[i].Bounds;
+                    hasRecognizedInk = current.X >= box.Left && current.X < box.Right
+                        && current.Y >= box.Top && current.Y < box.Bottom;
+                }
                 for(var dy=-1;dy<=1;dy++)
                 for(var dx=-1;dx<=1;dx++)
                 {

@@ -50,6 +50,12 @@ internal static class OcrPixelAndCacheTests
         Check(cache.Find(changed) is null, "Changed last pixel reused stale text.");
         Check(cache.Find(first with { Width = 5, Height = 10 }) is null, "Different crop shape reused stale geometry.");
         Check(cache.Find(changed with { Digest = first.Digest }) is null, "Hash collision bypassed exact pixel comparison.");
+        var duplicate = first with { Bytes = first.Bytes.ToArray() };
+        var collision = changed with { Digest = first.Digest };
+        Check(OcrLineRecognitionCache.ExactRepresentatives([first, duplicate, collision, duplicate,
+                collision with { Bytes = collision.Bytes.ToArray() }, first with { Width = 5, Height = 10 }])
+            .SequenceEqual([0, 0, 2, 0, 2, 5]),
+            "Same-image OCR reused a different crop or lost the first exact representative.");
         cache.Store(changed, recognized);
         Check(cache.Find(first) is null && cache.Find(changed) is not null, "Entry capacity failed to evict.");
         cache.Clear();
@@ -57,6 +63,21 @@ internal static class OcrPixelAndCacheTests
         var tooSmall = new OcrLineRecognitionCache(maximumPixelBytes: 100);
         tooSmall.Store(first, recognized);
         Check(tooSmall.Find(first) is null, "Pixel memory limit was exceeded.");
+        var viewport = new OcrLineRecognitionCache();
+        var visible = new List<OcrLineRecognitionCache.Pixels>();
+        // A normal dense page (the real regression has 107 lines) must fit
+        // without evicting its unchanged visible rows after the first pass.
+        for (var index = 0; index < 110; index++)
+        {
+            crop.Erase(new SKColor((byte)index, 80, 120));
+            var pixels = OcrLineRecognitionCache.Snapshot(crop, default);
+            visible.Add(pixels);
+            viewport.Store(pixels, recognized);
+        }
+        Check(visible.All(pixels => ReferenceEquals(viewport.Find(pixels), recognized)),
+            "A normal visible working set still churned the default OCR cache.");
+        viewport.Clear();
+        Check(visible.All(pixels => viewport.Find(pixels) is null), "Viewport retirement retained OCR content.");
         using var cancelled = new CancellationTokenSource();
         using var cancelledBitmap = new Bitmap(1, 1);
         cancelled.Cancel();

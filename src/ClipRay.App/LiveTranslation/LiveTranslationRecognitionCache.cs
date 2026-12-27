@@ -100,7 +100,9 @@ internal sealed class LiveTranslationRecognitionCache
     private static OcrRecognitionResult Freeze(OcrRecognitionResult result)
     {
         static OcrWord FreezeWord(OcrWord word) => word with
-        { RecognitionWords = Array.AsReadOnly(word.RecognitionWords.Select(FreezeWord).ToArray()) };
+        { RecognitionWords = Array.AsReadOnly(word.RecognitionWords.Select(FreezeWord).ToArray()),
+          NativeWhitespaceRepair = word.NativeWhitespaceRepair is { } repair ? repair with {
+              Words = Array.AsReadOnly(repair.Words.Select(FreezeWord).ToArray()) } : null };
         return result with { Blocks = Array.AsReadOnly(result.Blocks.Select(block => block with {
             Words = Array.AsReadOnly(block.Words.Select(FreezeWord).ToArray()),
             PrimaryRecognitionWords = Array.AsReadOnly(block.PrimaryRecognitionWords.Select(FreezeWord).ToArray())

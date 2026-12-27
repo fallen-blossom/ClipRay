@@ -171,7 +171,8 @@ public sealed class RegionRecordingRuntime : IRecordingRuntime
                 await Task.WhenAll(Stop("video-drain", _video.StopAsync),
                     Stop("audio-drain", () => _audio?.StopAsync() ?? Task.CompletedTask)).ConfigureAwait(false);
                 await Stop("encoder-finalize", _recorder.StopAsync).ConfigureAwait(false);
-                Report = (_recorder.Report ?? RecordingStopReport.Empty) with { FirstFault = Faults.First };
+                var report = _recorder.Report ?? RecordingStopReport.Empty;
+                Report = report with { FirstFault = Faults.First ?? report.FirstFault };
             });
         }
     }

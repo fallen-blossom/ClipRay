@@ -8,6 +8,28 @@ namespace ClipRay.App.Ocr;
 
 internal static class OcrBitmapPixels
 {
+    internal static byte[]? TryCopyOpaqueBgra(Bitmap source, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var rowLength = checked(source.Width * 4);
+        var pixels = new byte[checked(rowLength * source.Height)];
+        var data = source.LockBits(new Rectangle(0, 0, source.Width, source.Height),
+            ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+        try
+        {
+            for (var y = 0; y < source.Height; y++)
+            {
+                token.ThrowIfCancellationRequested();
+                Marshal.Copy(IntPtr.Add(data.Scan0, checked(y * data.Stride)), pixels, y * rowLength, rowLength);
+            }
+        }
+        finally { source.UnlockBits(data); }
+
+        for (var alpha = 3; alpha < pixels.Length; alpha += 4)
+            if (pixels[alpha] != 255) return null;
+        return pixels;
+    }
+
     // Opaque screen captures need no PNG compression/decompression between APIs.
     // Both sides own their storage; neither native inference nor disposal can
     // outlive a borrowed GDI lock. Use premultiplied BGRA on both sides.

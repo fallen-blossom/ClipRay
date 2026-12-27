@@ -20,14 +20,15 @@ public partial class App
     }
     private void RequestImageOutputRetirement()
     {
-        _imageOutputAdmissionClosed=true;
+        Volatile.Write(ref _imageOutputAdmissionClosed, true);
+        if (Volatile.Read(ref _openingRegion) is { } pending) AbortFrozenRegion(pending, false);
         if (_imageOutputRetirement is not null) return;
         _imageOutputRetirement=(_imageOutputLifetime ??= new()).RetireAsync(() => Task.CompletedTask);
         _translationRetirements.Track("image-output",_imageOutputRetirement);
     }
     internal Action<ImageDeliveryOutcome?, AppSettings>? ImageDeliveryObserver { get; set; }
     internal Action<bool, Rectangle[]>? ImageFeedbackOverride { get; set; }
-    internal Action<string>? OutputWarningOverride { get; set; }
+    internal Action<string, Forms.ToolTipIcon>? OutputNotificationOverride { get; set; }
 
     internal async Task<ImageDeliveryOutcome?> RunQuickCaptureAsync(Func<Task<CapturedFrame>> capture,
         Func<CapturedFrame, IEnumerable<Rectangle>> successBounds, bool honorSystemFeedback = false)
@@ -43,7 +44,7 @@ public partial class App
             if (!CanDeliverImageOutput) return null;
             delivery = await output.SaveWithDeliveryAsync(frame.Bitmap,canPublish:()=>CanDeliverImageOutput);
             if (!CanDeliverImageOutput) return delivery;
-            ReportImageDelivery(delivery, settings);
+            ReportScreenshotCopyFailure(delivery, settings);
             if (settings.ShowBorderFeedback && (!honorSystemFeedback || CaptureFeedbackPolicy.ShouldShowAppSuccess(frame.HasSystemCaptureFeedback)))
             {
                 var bounds = successBounds(frame).ToArray();
@@ -52,15 +53,15 @@ public partial class App
             }
             return delivery;
         }
-        catch
+        catch (Exception exception)
         {
             if (delivery is not null)
             {
-                OutputWarning(AppInterfaceLanguage.Text(settings.InterfaceLanguage, "PNG 已保存；完成反馈未能显示。", "PNG saved; completion feedback unavailable."));
+                MediaDeliveryTrace.Record("capture_feedback_unavailable", null, new { Type = exception.GetType().Name, exception.HResult });
                 return delivery;
             }
             if (!CanDeliverImageOutput) return null;
-            OutputWarning(AppInterfaceLanguage.Text(settings.InterfaceLanguage, "截图未保存，请检查输出目录后重试。", "Capture was not saved; check the output folder and retry."));
+            ShowOutputNotification(AppInterfaceLanguage.Text(settings.InterfaceLanguage, "截图未保存，请检查输出目录后重试。", "Capture was not saved; check the output folder and retry."));
             if (settings.ShowBorderFeedback)
             {
                 try
@@ -75,31 +76,46 @@ public partial class App
         finally { try { ImageDeliveryObserver?.Invoke(delivery, settings); } catch { } }
     }
 
-    private void ReportImageDelivery(ImageDeliveryOutcome delivery, AppSettings settings)
+    private void ReportScreenshotCopyFailure(ImageDeliveryOutcome delivery, AppSettings settings)
     {
-        if (!CanDeliverImageOutput) return;
-        var message = AppInterfaceLanguage.Text(settings.InterfaceLanguage,
-            delivery.ClipboardRequested && !delivery.ClipboardCopied ? "PNG 已保存；未复制到剪贴板，可从最近截取重试。" : "PNG 已保存。",
-            delivery.ClipboardRequested && !delivery.ClipboardCopied ? "PNG saved; not copied. Retry from Recent captures." : "PNG saved.");
-        if (delivery.ClipboardState == ClipboardPublicationState.Published)
-            message = AppInterfaceLanguage.Text(settings.InterfaceLanguage,
-                "PNG 已保存并复制；退出后的剪贴板保留未确认，可从最近截取再次复制。",
-                "PNG saved and copied; clipboard persistence after exit is unconfirmed. Copy again from Recent captures if needed.");
-        if (delivery.DiagnosticFailure is not null)
-            message += AppInterfaceLanguage.Text(settings.InterfaceLanguage, " 诊断回读未完成。", " Diagnostic readback unavailable.");
-        if ((delivery.ClipboardRequested && (!delivery.ClipboardCopied || !delivery.ClipboardPersistenceConfirmed)) || delivery.DiagnosticFailure is not null) OutputWarning(message);
+        if (!CanDeliverImageOutput || !delivery.ClipboardRequested) return;
+        if (delivery.ClipboardCopied)
+        {
+            if (!delivery.ClipboardPersistenceConfirmed)
+            {
+                try
+                {
+                    SetTrayTooltip(AppInterfaceLanguage.Text(settings.InterfaceLanguage,
+                        "ClipRay | 已复制；退出后的保留未确认", "ClipRay | Copied; persistence unconfirmed"));
+                }
+                catch { }
+            }
+            return;
+        }
+        ShowOutputNotification(AppInterfaceLanguage.Text(settings.InterfaceLanguage,
+            "截图已保存。未能复制到剪贴板，可从“最近截取”重试。",
+            "Screenshot saved. Copying failed; retry from Recent captures."), Forms.ToolTipIcon.Info);
     }
 
-    private void OutputWarning(string message)
+    private string NotifyLongCapturePreviewUnavailable(string language)
+    {
+        var message = AppInterfaceLanguage.Text(language,
+            "长截图已保存。预览未打开，可从“最近截取”找到文件或再次复制。",
+            "Scrolling capture saved. Preview unavailable; find the file or copy it from Recent captures.");
+        ShowOutputNotification(message, Forms.ToolTipIcon.Info);
+        return message;
+    }
+
+    private void ShowOutputNotification(string message, Forms.ToolTipIcon icon = Forms.ToolTipIcon.Warning)
     {
         if (!CanDeliverImageOutput) return;
         try
         {
-            if (OutputWarningOverride is {} notify) notify(message);
+            if (OutputNotificationOverride is {} notify) notify(message, icon);
             else
             {
                 SetTrayTooltip("ClipRay | " + message);
-                _trayIcon?.ShowBalloonTip(4000, "ClipRay", message, Forms.ToolTipIcon.Warning);
+                _trayIcon?.ShowBalloonTip(4000, "ClipRay", message, icon);
             }
         }
         catch { }

@@ -58,8 +58,6 @@ public sealed record CleanupResult(
 }
 
 public sealed record CleanupPathOutcome(string Path, string Status, string Reason);
-public sealed record CleanupCandidate(string Root, string Path, CompletedOutputReceipt Receipt);
-
 public static class CleanupPathPolicy
 {
     public static bool CanDescend(FileAttributes attributes) =>
@@ -71,7 +69,6 @@ public sealed class CleanupService
 {
     private readonly CompletedOutputStore _completed;
     private readonly ICleanupRecycleBackend _recycle;
-    internal Action<CleanupCandidate>? BeforeExecution { get; set; }
     public CleanupService(CompletedOutputStore? completed = null, ICleanupRecycleBackend? recycle = null)
     {
         _completed = completed ?? new();
@@ -89,73 +86,120 @@ public sealed class CleanupService
     {
         ArgumentNullException.ThrowIfNull(plan);
         var outcomes = new List<CleanupPathOutcome>();
-        var candidates = Scan(plan, outcomes);
-        outcomes.AddRange(ExecuteCandidates(plan, candidates));
-        return new(outcomes.Count(x => x.Status == "recycled"), 0,
-            outcomes.Count(x => x.Status == "skipped"), outcomes.Count(x => x.Status == "failed")) { Items = outcomes };
-    }
-
-    public IReadOnlyList<CleanupCandidate> Scan(CleanupPlan plan, IList<CleanupPathOutcome>? observations = null)
-    {
-        var candidates = new List<CleanupCandidate>();
+        var recycledFiles = 0;
+        var roots = plan.Targets.Select(t => Path.TrimEndingDirectorySeparator(Path.GetFullPath(t.RootDirectory)))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var target in plan.Targets)
         {
             if (!IsSafeDirectory(target.RootDirectory))
-            { observations?.Add(new(target.RootDirectory, "skipped", "root-unavailable-or-reparse")); continue; }
+            { outcomes.Add(new(target.RootDirectory, "skipped", "root-unavailable-or-reparse")); continue; }
             try
             {
-                var directories = new[] { target.RootDirectory }.Concat(Directory.GetDirectories(target.RootDirectory)
-                    .Where(d => IsDateDirectory(Path.GetFileName(d))));
-                foreach (var directory in directories)
+                if (Directory.EnumerateFiles(target.RootDirectory).Any())
+                    outcomes.Add(new(target.RootDirectory, "skipped", "loose-outputs-retained"));
+                foreach (var directory in Directory.EnumerateDirectories(target.RootDirectory))
                 {
-                    if (!IsSafeDirectory(directory)) { observations?.Add(new(directory,"skipped","directory-reparse")); continue; }
-                    using var lease = CompletedOutputStore.EnterDirectory(directory);
-                    foreach (var file in Directory.GetFiles(directory))
-                    {
-                        var kind = CompletedRecordingName.IsMatch(Path.GetFileName(file)) ? CleanupFileKind.CompletedRecording : CleanupFileKind.CompletedImage;
-                        if (!IsOwnedCompletedFile(Path.GetFileName(file), target.FileKinds))
-                        { observations?.Add(new(file,"skipped","outside-completed-output-contract")); continue; }
-                        if (!_completed.TryGetEligible(file,kind,plan.CutoffUtc,out var receipt,out var reason))
-                        { observations?.Add(new(file,"skipped",reason)); continue; }
-                        candidates.Add(new(Path.GetFullPath(target.RootDirectory),Path.GetFullPath(file),receipt!));
-                    }
+                    if (!IsDateDirectory(Path.GetFileName(directory))) continue;
+                    var (outcome, fileCount) = RecycleDay(directory, target, plan.CutoffUtc, roots);
+                    outcomes.Add(outcome);
+                    recycledFiles += fileCount;
                 }
             }
-            catch { observations?.Add(new(target.RootDirectory,"failed","scan-unavailable")); }
+            catch { outcomes.Add(new(target.RootDirectory, "failed", "scan-unavailable")); }
         }
-        return candidates;
+        return new(recycledFiles, outcomes.Count(x => x.Status == "recycled"),
+            outcomes.Count(x => x.Status == "skipped"), outcomes.Count(x => x.Status == "failed")) { Items = outcomes };
     }
 
-    public IReadOnlyList<CleanupPathOutcome> ExecuteCandidates(CleanupPlan plan, IReadOnlyList<CleanupCandidate> candidates)
+    private (CleanupPathOutcome Outcome, int FileCount) RecycleDay(string directory, CleanupTarget target,
+        DateTime cutoff, IReadOnlySet<string> roots)
     {
-        var results = new List<CleanupPathOutcome>();
-        foreach (var candidate in candidates)
+        (CleanupPathOutcome, int) Skip(string reason) => (new(directory, "skipped", reason), 0);
+        try
         {
-            try
+            using var lease = CompletedOutputStore.EnterDirectory(directory);
+            if (!IsSafeDirectory(directory)) return Skip("directory-unavailable-or-reparse");
+            var prefix = directory + Path.DirectorySeparatorChar;
+            if (roots.Any(root => string.Equals(root, directory, StringComparison.OrdinalIgnoreCase)
+                || root.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))) return Skip("contains-output-root");
+
+            var entries = Directory.GetFileSystemEntries(directory);
+            var allFiles = new Dictionary<string, (long Size, DateTime WrittenUtc)>(StringComparer.OrdinalIgnoreCase);
+            var outputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var proofDirectory = Path.Combine(directory, CompletedOutputStore.ReceiptDirectoryName);
+            var hasProofDirectory = false;
+            foreach (var path in entries)
             {
-                BeforeExecution?.Invoke(candidate);
-                var target = plan.Targets.FirstOrDefault(t => string.Equals(Path.GetFullPath(t.RootDirectory),candidate.Root,StringComparison.OrdinalIgnoreCase));
-                var parent = Path.GetDirectoryName(candidate.Path)!;
-                var contained = string.Equals(parent,candidate.Root,StringComparison.OrdinalIgnoreCase)
-                    || IsDateDirectory(Path.GetFileName(parent)) && string.Equals(Path.GetDirectoryName(parent),candidate.Root,StringComparison.OrdinalIgnoreCase);
-                if (target is null || !target.FileKinds.Contains(candidate.Receipt.Kind) || !Path.IsPathFullyQualified(candidate.Path)
-                    || !string.Equals(candidate.Path,Path.GetFullPath(candidate.Path),StringComparison.OrdinalIgnoreCase) || !contained || !IsSafeDirectory(parent)
-                    || !IsOwnedCompletedFile(Path.GetFileName(candidate.Path),target.FileKinds))
-                { results.Add(new(candidate.Path,"skipped","candidate-outside-contract")); continue; }
-                using var lease = CompletedOutputStore.EnterDirectory(parent);
-                if (!_completed.TryGetEligible(candidate.Path,candidate.Receipt.Kind,plan.CutoffUtc,out var current) || current != candidate.Receipt)
-                { results.Add(new(candidate.Path,"skipped","candidate-changed-before-execution")); continue; }
-                _recycle.RecycleFile(candidate.Path);
-                results.Add(new(candidate.Path,"recycled","completed-expired"));
+                var attributes = File.GetAttributes(path);
+                if (attributes.HasFlag(FileAttributes.ReparsePoint)) return Skip("output-or-receipt-unsafe");
+                if (attributes.HasFlag(FileAttributes.Directory))
+                {
+                    if (!string.Equals(path, proofDirectory, StringComparison.OrdinalIgnoreCase))
+                        return Skip("outside-completed-output-contract");
+                    hasProofDirectory = true;
+                    continue;
+                }
+                if (GetOwnedKind(Path.GetFileName(path), target.FileKinds) is null)
+                    return Skip("outside-completed-output-contract");
+                outputs.Add(path);
+                allFiles.Add(path, Stamp(path));
             }
-            catch { results.Add(new(candidate.Path,"failed","recycle-unavailable")); }
+
+            if (!hasProofDirectory) return Skip(outputs.Count > 0 ? "completion-receipt-missing" : "folder-ownership-unknown");
+            var proofs = Directory.GetFileSystemEntries(proofDirectory);
+            if (proofs.Length == 0) return Skip(outputs.Count > 0 ? "completion-receipt-missing" : "folder-ownership-unknown");
+            var proofOutputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var proof in proofs)
+            {
+                if ((File.GetAttributes(proof) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                    return Skip("output-or-receipt-unsafe");
+                var name = Path.GetFileName(proof);
+                if (!name.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                    || GetOwnedKind(name[..^5], target.FileKinds) is not { } kind)
+                    return Skip("outside-completed-output-contract");
+                var path = Path.Combine(directory, name[..^5]);
+                allFiles.Add(proof, Stamp(proof));
+                proofOutputs.Add(path);
+                if (outputs.Contains(path))
+                {
+                    if (!_completed.TryGetEligible(path, kind, cutoff, out _, out var reason)) return Skip(reason);
+                }
+                else
+                {
+                    // Older ClipRay versions moved the output alone. The saved
+                    // receipt still establishes ownership of this sidecar.
+                    if (!CompletedOutputStore.TryReadReceipt(path, kind, out var record, out var reason)) return Skip(reason);
+                    if (record!.WrittenUtc >= cutoff) return Skip("within-retention");
+                }
+            }
+            if (!outputs.IsSubsetOf(proofOutputs)) return Skip("completion-receipt-missing");
+            if (!IsSafeDirectory(directory) || !IsSafeDirectory(proofDirectory)
+                || !SameEntries(directory, entries) || !SameEntries(proofDirectory, proofs)
+                || allFiles.Any(pair => !CompletedOutputStore.IsOrdinaryPath(pair.Key) || Stamp(pair.Key) != pair.Value))
+                return Skip("candidate-changed-before-execution");
+
+            try { _recycle.RecycleDirectory(directory); }
+            catch { return (new(directory, "failed", "recycle-unavailable"), 0); }
+            return (new(directory, "recycled", "completed-expired"), outputs.Count);
         }
-        return results;
+        catch (TimeoutException) { return Skip("directory-busy"); }
+        catch { return (new(directory, "failed", "scan-unavailable"), 0); }
     }
 
-    internal static bool IsOwnedCompletedFile(string fileName, IReadOnlySet<CleanupFileKind> kinds) =>
+    private static bool SameEntries(string directory, IEnumerable<string> previous) =>
+        new HashSet<string>(previous, StringComparer.OrdinalIgnoreCase).SetEquals(Directory.EnumerateFileSystemEntries(directory));
+
+    private static (long, DateTime) Stamp(string path)
+    {
+        var info = new FileInfo(path);
+        return (info.Length, info.LastWriteTimeUtc);
+    }
+
+    private static CleanupFileKind? GetOwnedKind(string fileName, IReadOnlySet<CleanupFileKind> kinds) =>
         kinds.Contains(CleanupFileKind.CompletedImage) && CompletedImageName.IsMatch(fileName)
-        || kinds.Contains(CleanupFileKind.CompletedRecording) && CompletedRecordingName.IsMatch(fileName);
+            ? CleanupFileKind.CompletedImage
+            : kinds.Contains(CleanupFileKind.CompletedRecording) && CompletedRecordingName.IsMatch(fileName)
+                ? CleanupFileKind.CompletedRecording : null;
 
     private static bool IsSafeDirectory(string path) => Directory.Exists(path) && CompletedOutputStore.IsOrdinaryPath(path);
 

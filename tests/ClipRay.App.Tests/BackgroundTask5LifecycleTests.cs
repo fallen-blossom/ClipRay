@@ -7,12 +7,14 @@ using ClipRay.App.Settings;
 internal static partial class BackgroundTask5Tests
 {
     private static (string,Action)[] MoreCases() => [
+        ("remote-tray-stop", RemoteTrayStop),
         ("audio-capacity", () => AudioCapacity().GetAwaiter().GetResult()),
         ("video-leases", () => VideoLeases().GetAwaiter().GetResult()),
         ("encoder-held-write", () => EncoderHeld(false).GetAwaiter().GetResult()),
         ("encoder-held-finalize", () => EncoderHeld(true).GetAwaiter().GetResult()),
         ("commit-and-cleanup", () => CommitCleanup().GetAwaiter().GetResult()),
         ("commit-conflict", () => CommitConflict().GetAwaiter().GetResult()),
+        ("no-video-delivery", () => NoVideoDelivery().GetAwaiter().GetResult()),
         ("app-pending", () => AppPending(false).GetAwaiter().GetResult()),
         ("app-closed-preview", () => AppPending(true).GetAwaiter().GetResult()),
         ("app-first-fault", () => AppFirstFault().GetAwaiter().GetResult()),
@@ -28,6 +30,7 @@ internal static partial class BackgroundTask5Tests
         ("finalize-failure", () => FinalizeFailure().GetAwaiter().GetResult()),
         ("startup-reentrant-stop", () => StartupReentrantStop().GetAwaiter().GetResult()),
         ("clock-pacer", ClockPacer),
+        ("wgc-presentation-clock", WgcPresentationClock),
         ("app-recording-options", () => AppRecordingOptions().GetAwaiter().GetResult()),
         ("review-startup-exit", () => ReviewStartupExit().GetAwaiter().GetResult()),
         ("review-cancel-exit", () => ReviewCancelExit().GetAwaiter().GetResult()),
@@ -35,6 +38,37 @@ internal static partial class BackgroundTask5Tests
         ("review-selection-feedback", () => ReviewSelectionFeedback().GetAwaiter().GetResult()),
         ("review-silent-files", () => ReviewSilentFiles().GetAwaiter().GetResult())
     ];
+    private static void RemoteTrayStop()
+    {
+        var env = new Environment();
+        var app = NewApp(env);
+        var context = SynchronizationContext.Current;
+        using var menu = app.CreateTrayMenu();
+        // This synthetic environment dispatches inline. WinForms installs a
+        // context on menu construction but there is no application message loop.
+        SynchronizationContext.SetSynchronizationContext(context);
+        var stop = BackgroundTask3LifetimeTests.Field<System.Windows.Forms.ToolStripMenuItem>(app, "_stopRecordingMenuItem");
+        RemoteCaptureTests.OpenMenu(menu);
+        Check(!stop.Enabled, "An idle recorder offered Stop.");
+        Check(Start(app).WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult(), "Could not start synthetic recording.");
+        try
+        {
+            env.Videos[0].Emit();
+            RemoteCaptureTests.OpenMenu(menu);
+            Check(stop.Enabled && ReferenceEquals(menu.Items[0], stop), "Tray stop was not promoted.");
+            stop.PerformClick();
+            Check(app.RecordingController.State != "recording", "The menu click did not stop the recording.");
+            app.RecordingController.PhysicalCompletion?.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            Check(app.RecordingController.LastReport is { Saved: true }
+                && env.Preview.Creates == 1 && env.Preview.Attaches == 1 && env.Copies == 1
+                && File.ReadAllBytes(env.CreatedPaths.Single().FinalPath).SequenceEqual(Backend.Bytes),
+                "Stop skipped file commit or preview.");
+            RemoteCaptureTests.OpenMenu(menu);
+            Check(!stop.Enabled, "Stale stop command survived completion.");
+        }
+        finally { app.RecordingController.StopAsync().GetAwaiter().GetResult(); }
+    }
+
     private static async Task AudioCapacity()
     {
         var entered=Signal();var release=Signal();var faults=new RecordingFaultSignal();var faultCount=0;
@@ -100,8 +134,8 @@ internal static partial class BackgroundTask5Tests
         var paths=NewPaths();var backend=new Backend(paths);using var held=new ManualResetEventSlim();backend.Hold=held;
         backend.HoldFinalize=finalize;backend.HoldWrite=!finalize;
         var encoder=new MediaFoundationRecorder(paths,backend,new());await encoder.StartAsync(default);
-        Task write=Task.CompletedTask;
-        if(!finalize)write=encoder.WriteVideoAsync(new(new byte[16],2,2,0,1)).AsTask();
+        var write = encoder.WriteVideoAsync(MakeVideoSample()).AsTask();
+        if (finalize) await write;
         var stop=finalize?encoder.StopAsync():Task.CompletedTask;
         await backend.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
         if(!finalize)stop=encoder.StopAsync();var second=encoder.StopAsync();var dispose=encoder.DisposeAsync().AsTask();
@@ -116,7 +150,9 @@ internal static partial class BackgroundTask5Tests
         foreach(var stage in new[]{"writer","mf"})
         {
             var paths=NewPaths();var backend=new Backend(paths){FailRelease=stage=="writer",FailShutdown=stage=="mf"};
-            var encoder=new MediaFoundationRecorder(paths,backend,new());await encoder.StartAsync(default);await encoder.DisposeAsync();
+            var encoder=new MediaFoundationRecorder(paths,backend,new());await encoder.StartAsync(default);
+            await encoder.WriteVideoAsync(MakeVideoSample());
+            await encoder.DisposeAsync();
             Check(encoder.Report is {Saved:true,Encoded:true,ResourcesReleased:false}&&backend.Releases==1&&backend.Shutdowns==1
                 &&File.ReadAllBytes(paths.FinalPath).SequenceEqual(Backend.Bytes),"Cleanup error erased commit or skipped a release.");
         }
@@ -124,14 +160,36 @@ internal static partial class BackgroundTask5Tests
     private static async Task CommitConflict()
     {
         var paths=NewPaths();File.WriteAllBytes(paths.FinalPath,[9,8,7]);var backend=new Backend(paths);var encoder=new MediaFoundationRecorder(paths,backend,new());
-        await encoder.StartAsync(default);await encoder.StopAsync();
+        await encoder.StartAsync(default);
+        await encoder.WriteVideoAsync(MakeVideoSample());
+        await encoder.StopAsync();
         Check(encoder.Report is {Encoded:true,Saved:false}&&encoder.Report.FirstFault?.Stage=="file-commit"
             &&File.ReadAllBytes(paths.PartialPath).SequenceEqual(Backend.Bytes)&&File.ReadAllBytes(paths.FinalPath).SequenceEqual(new byte[]{9,8,7}),"Commit conflict overwrote/lost bytes.");
+    }
+    private static async Task NoVideoDelivery()
+    {
+        foreach (var wroteAudio in new[] { false, true })
+        {
+            var env = new Environment();
+            var app = NewApp(env);
+            Check(await Start(app), "No-video fixture could not start the production controller.");
+            if (wroteAudio) await env.Audios[0].EmitAsync();
+            var report = await app.RecordingController.StopAsync();
+            var paths = env.CreatedPaths.Single();
+            Check(report is { Saved: false, Encoded: false, ResourcesReleased: true, FirstFault.Stage: "video-empty" }
+                && env.Backends[0].Finalizes == 1 && env.Backends[0].Releases == 1,
+                "Successful writer finalization was mistaken for a video recording.");
+            Check(!File.Exists(paths.FinalPath) && File.ReadAllBytes(paths.PartialPath).SequenceEqual(Backend.Bytes)
+                && env.Copies == 0 && env.Preview.Attaches == 0 && env.Preview.Failures == 1,
+                "A recording with no written video was published or its partial file was lost.");
+        }
     }
     private static async Task AppPending(bool close)
     {
         using var held=new ManualResetEventSlim();var env=new Environment {HoldFinalize=held};var app=NewApp(env);app.RecordingController.StopBudget=TimeSpan.FromMilliseconds(40);
-        Check(await Start(app),"Actual App start failed.");var observe=app.RecordingController.StopAsync();await env.Backends[0].Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Check(await Start(app),"Actual App start failed.");
+        env.Videos[0].Emit();
+        var observe=app.RecordingController.StopAsync();await env.Backends[0].Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
         Task? physical=app.RecordingController.PhysicalCompletion;
         try
         {
@@ -148,10 +206,13 @@ internal static partial class BackgroundTask5Tests
         foreach(var stage in new[]{"graphics-capture","video-write","audio-device","audio-write","video-admission"})
         {
             var env=new Environment();var app=NewApp(env);Check(await Start(app),"Fault fixture failed start.");
+            env.Videos[0].Emit();
             var first=new IOException(stage);env.Faults!.TrySet(stage,first);env.Faults.TrySet("later",new Exception("later"));
             await app.RecordingController.StopAsync();
             Check(env.Videos[0].Closed&&env.Audios[0].Closed&&app.RecordingController.LastReport?.FirstFault?.Error==first
                 &&env.Feedback.Disposed==1,"First fault not propagated through actual App or admissions stayed open.");
+            Check(app.RecordingController.LastReport is { Saved: true } && env.Copies == 1 && env.Preview.Attaches == 1,
+                "A successfully written video became unavailable after the source fault.");
         }
     }
     private static async Task AppDelivery()
@@ -160,7 +221,9 @@ internal static partial class BackgroundTask5Tests
         {
             var env=new Environment {CopyFailure=mode=="copy-fail",CopyThrow=mode=="copy-throw",PreviewCreateFailure=mode=="preview-create",
                 PreviewAttachFailure=mode=="preview-attach",CleanupFailure=mode=="cleanup"};var app=NewApp(env,mode!="off");
-            Check(await Start(app),"Delivery fixture failed start.");var result=await app.RecordingController.StopAsync();
+            Check(await Start(app),"Delivery fixture failed start.");
+            env.Videos[0].Emit();
+            var result=await app.RecordingController.StopAsync();
             Check(result is {Saved:true}&&File.ReadAllBytes(result.Paths!.FinalPath).SequenceEqual(Backend.Bytes)&&env.Copies==(mode=="off"?0:1),"Delivery changed saved result or ignored copy preference.");
             Check(app.RecordingController.IsBusy==(mode=="cleanup"),"Unreleased owner was forgotten.");
         }
@@ -201,6 +264,7 @@ internal static partial class BackgroundTask5Tests
     private static async Task AppExit()
     {
         using var held=new ManualResetEventSlim();var env=new Environment{HoldFinalize=held};var app=NewApp(env);Check(await Start(app),"Exit fixture failed start.");var finals=0;
+        env.Videos[0].Emit();
         Check(!await app.RequestManagedShutdownAsync(()=>Task.FromResult(false),()=>finals++),"Cancelled exit completed.");
         Check(!env.Videos[0].Closed&&env.Backends[0].Finalizes==0,"Cancelled draft stopped recording.");
         try
@@ -256,6 +320,7 @@ internal static partial class BackgroundTask5Tests
     private static async Task FinalizeFailure()
     {
         var env=new Environment();var app=NewApp(env);Check(await Start(app),"Finalize-fault start failed.");env.Backends[0].FailFinalize=true;
+        env.Videos[0].Emit();
         var report=await app.RecordingController.StopAsync();
         Check(report is {Saved:false,Encoded:false,ResourcesReleased:true}&&report.FirstFault?.Stage=="encoder-finalize"
             &&File.ReadAllBytes(report.Paths!.PartialPath).SequenceEqual(Backend.Bytes)&&!File.Exists(report.Paths.FinalPath)
@@ -278,6 +343,32 @@ internal static partial class BackgroundTask5Tests
         var timeline=new RecordingTimeline(100,1000);Check(timeline.GetTimestamp100Nanoseconds(RecordingStream.Video,101)==10000,"QPC timeline changed.");
         var rejected=false;try{timeline.GetTimestamp100Nanoseconds(RecordingStream.Video,101);}catch(InvalidOperationException){rejected=true;}Check(rejected,"Nonmonotonic timestamp accepted.");
     }
+    private static void WgcPresentationClock()
+    {
+        const long frequency = 3_125_000;
+        const long epoch = 137 * frequency;
+        const long epochTimeSpanTicks = 137 * TimeSpan.TicksPerSecond;
+        var timeline = new RecordingTimeline(epoch, frequency);
+        Check(timeline.GetVideoPresentationTimestamp(TimeSpan.FromTicks(epochTimeSpanTicks - 20_000)) == 0,
+            "The compositor's first frame can predate the capture epoch and should open at zero.");
+        Check(timeline.GetVideoPresentationTimestamp(TimeSpan.FromTicks(epochTimeSpanTicks - 10_000)) is null,
+            "A second frame before capture began was assigned a duplicate opening timestamp.");
+        Check(timeline.GetTimestamp100Nanoseconds(RecordingStream.Audio, epoch + frequency / 10) == 1_000_000
+            && timeline.GetVideoPresentationTimestamp(TimeSpan.FromTicks(epochTimeSpanTicks + 1_000_000)) == 1_000_000,
+            "Compositor TimeSpan ticks and audio counter ticks did not share their QPC epoch.");
+        Check(timeline.GetVideoPresentationTimestamp(TimeSpan.FromTicks(epochTimeSpanTicks + 900_000)) is null,
+            "An older queued frame moved the video timestamp backwards.");
+
+        var captureTimeline = new RecordingTimeline(epoch, frequency);
+        var pacer = new RecordingFramePacer(60, TimeSpan.TicksPerSecond);
+        // The same set of presented frames can be delivered in bursts by the capture callback.
+        var presentationTimes = Enumerable.Range(0, 120).Select(index => epochTimeSpanTicks + index * 166_667L);
+        var captured = presentationTimes.Count(presentation =>
+            captureTimeline.GetVideoPresentationTimestamp(TimeSpan.FromTicks(presentation)) is long timestamp
+            && pacer.ShouldCapture(timestamp));
+        Check(captured == 120, "Presentation timestamps lost valid 60 Hz frames.");
+    }
+    private static VideoRecordingSample MakeVideoSample() => new(new byte[16], 2, 2, 0, 1);
     internal static RecordingOutputPaths NewPaths()
     {var root=Path.Combine(Path.GetTempPath(),"clipray-task5-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);return new(Path.Combine(root,"own.partial.mp4"),Path.Combine(root,"own.mp4"));}
     private static ClipRay.App.App NewApp(Environment env,bool copy=true)
@@ -340,7 +431,7 @@ internal static partial class BackgroundTask5Tests
         public Task DispatchAsync(Action action){action();return Task.CompletedTask;}
     }
     private sealed class Feedback : IRecordingFeedback{internal bool Ready=true;internal int Disposed;internal Action? OnClose;public bool IsReady=>Ready;public void Dispose(){Disposed++;OnClose?.Invoke();}}
-    private sealed class FakePreview : IRecordingPendingPreview{public bool IsClosed{get;set;}internal int Creates,Attaches,PendingCount;internal bool AttachFailure;public void Pending(string message){PendingCount++;}public void Attach(bool copied){Attaches++;if(AttachFailure)throw new IOException("attach");}public void Fail(string message){}}
+    private sealed class FakePreview : IRecordingPendingPreview{public bool IsClosed{get;set;}internal int Creates,Attaches,PendingCount,Failures;internal bool AttachFailure;public void Pending(string message){PendingCount++;}public void Attach(bool copied){Attaches++;if(AttachFailure)throw new IOException("attach");}public void Fail(string message){Failures++;}}
     private sealed class Source : IGraphicsCaptureSource
     {
         internal int Starts,Disposes;internal bool Closed;internal RecordingFaultSignal? Faults;private RecordingVideoPump? _pump;

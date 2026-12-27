@@ -1,3 +1,4 @@
+using System.Windows.Threading;
 using System.Drawing;
 using System.IO;
 using System.Security.Cryptography;
@@ -12,6 +13,26 @@ using ClipRay.Core.Geometry;
 
 internal static class ScreenshotEvidenceTests
 {
+    private static void PreviewYieldsToUi(ScreenshotTranslationEvidence trace, Func<BitmapSource> render)
+    {
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        var frame = new DispatcherFrame();
+        var events = new List<string>();
+        var saved = trace.SaveRenderedLayerAfterUiAsync(dispatcher, () =>
+        {
+            events.Add("preview");
+            return render();
+        });
+        if (saved.IsCompleted || events.Count != 0) throw new Exception("Diagnostics ran inside result publication.");
+        dispatcher.InvokeAsync(() => events.Add("input"), DispatcherPriority.Input);
+        dispatcher.InvokeAsync(() => events.Add("paint"), DispatcherPriority.Render);
+        dispatcher.InvokeAsync(() => frame.Continue = false, DispatcherPriority.ContextIdle);
+        Dispatcher.PushFrame(frame);
+        saved.GetAwaiter().GetResult();
+        if (!events.SequenceEqual(["paint", "input", "preview"]) || trace.WriteFailures != 0)
+            throw new Exception("Queued UI work did not take priority over the offscreen evidence.");
+    }
+
     public static void RuntimeDataEvidenceRecordsInputsLayoutAndFingerprints()
     {
         var root = NewRoot();
@@ -39,7 +60,7 @@ internal static class ScreenshotEvidenceTests
                 trace.RecordOutcome(new ApplicationTranslationOutcome(true, TranslationPipelineStage.None,
                     "test", [], [], [], []));
                 trace.RecordOverlayDecision(true, "test-only", 1);
-                trace.SaveRenderedLayer(() => BitmapSource.Create(2, 2, 96, 96,
+                PreviewYieldsToUi(trace, () => BitmapSource.Create(2, 2, 96, 96,
                     PixelFormats.Bgra32, null, new byte[16], 8));
             }
             using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "manifest.json")));

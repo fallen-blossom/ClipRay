@@ -31,8 +31,11 @@ internal static class WorkbenchSessionTests
             source.SetPixel(0, 0, Color.Red);
         }
         await VerifyOrchestrator(source);
-        var identity = new VisualTextRegion("identity", "Someone @someone · 2h", [], new PixelRect(5, 5, 70, 20),
-            VisualTextRole.Metadata, VisualStructureConfidence.High);
+        var identityBounds = new PixelRect(5, 5, 70, 20);
+        const string identityText = "Someone @someone · 2h";
+        var identityLine = new ClipRay.App.Ocr.OcrTextBlock(identityText, identityBounds, []);
+        var identity = new VisualTextRegion("identity", identityText, [identityLine], identityBounds,
+            VisualTextRole.IdentityMetadata, VisualStructureConfidence.High);
         var identityPlan = InPlaceLayoutService.BuildRegionPlan(source, [identity], [new(true, "某人", "completed")]);
         Require(identityPlan.Items.Count == 0 && identityPlan.Rejections.Single().Reason == "identity-pixels-preserved",
             "shared layout protects inferred identity rows for every caller");

@@ -78,18 +78,11 @@ public sealed class TranslationApplicationRuntime : IDisposable
     public TranslationRouteKind ConfiguredDeepSeekRoute =>
         TranslationRouteKind.DeepSeekFlash;
 
-    private async Task<TranslationBatchOutcome> TranslateAsync(
+    private Task<TranslationBatchOutcome> TranslateAsync(
         TranslationRouteKind route,
         IReadOnlyList<TranslationRequest> requests,
         CancellationToken cancellationToken)
     {
-        if (route == TranslationRouteKind.Machine)
-        {
-            var machine = TranslationPipelineTrace.ObserveMachineProvider(_machine, "direct-machine");
-            var machineResults = await machine.TranslateManyAsync(requests, cancellationToken).ConfigureAwait(false);
-            return new(machineResults, new TranslationExecutionTrace(route, 0, 0, 0));
-        }
-
         Task<IReadOnlyList<TranslationResult>> Primary(
             TranslationRouteKind primaryRoute,
             IReadOnlyList<TranslationRequest> primaryRequests,
@@ -100,23 +93,11 @@ public sealed class TranslationApplicationRuntime : IDisposable
                     : VisualTranslationExecutionPolicy.ExecuteCloudAsync(
                         primaryRequests, _vault, _deepSeek, null, token));
 
-        if (_settings.MachineTranslationFallbackEnabled)
-        {
-            var machine = TranslationPipelineTrace.ObserveMachineProvider(_machine, "machine-fallback");
-            var fallback = await new TranslationFallbackCoordinator(Primary, machine)
-                .TranslateAsync(route, requests, cancellationToken).ConfigureAwait(false);
-            var attempted = fallback.Diagnostics
-                .Where(static diagnostic => diagnostic.Code.StartsWith("machine-fallback", StringComparison.Ordinal))
-                .Sum(static diagnostic => diagnostic.Count);
-            return new(fallback.Results, new TranslationExecutionTrace(
-                route,
-                attempted,
-                fallback.RecoveredCount,
-                fallback.FailedCount));
-        }
-
-        var results = await Primary(route, requests, cancellationToken).ConfigureAwait(false);
-        return new(results, new TranslationExecutionTrace(route, 0, 0, 0));
+        var machine = route == TranslationRouteKind.Machine || _settings.MachineTranslationFallbackEnabled
+            ? TranslationPipelineTrace.ObserveMachineProvider(_machine,
+                route == TranslationRouteKind.Machine ? "direct-machine" : "machine-fallback")
+            : null;
+        return VisualTranslationExecutionPolicy.ExecuteBatchAsync(route, requests, Primary, machine, cancellationToken);
     }
 
     public void Dispose()

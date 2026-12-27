@@ -1,12 +1,37 @@
 using ClipRay.Core.Geometry;
+using Microsoft.ML.OnnxRuntime;
+using RapidOcrNet;
 
 namespace ClipRay.App.Ocr;
+
+internal readonly record struct OcrLineScheduling(int SessionThreads, int ConcurrentLines);
 
 internal static class OcrExecutionPolicy
 {
     internal static int SelectThreads(int processorCount) => Math.Clamp(processorCount / 2, 1, 4);
     internal static readonly KeyValuePair<string,string>[] SessionEntries = [
         new("session.intra_op.allow_spinning", "0"), new("session.inter_op.allow_spinning", "0")];
+
+    // For many short independent lines use outer parallelism only. With
+    // nested pools each line otherwise waits for the same ONNX workers.
+    // Keep detector, live and smaller-machine budgets unchanged.
+    internal static OcrLineScheduling LineScheduling(int processors, bool interactive)
+    {
+        if (interactive && processors >= 16) return new(1, Math.Min(12, processors / 2));
+        var threads = SelectThreads(processors);
+        return new(threads, Math.Clamp(processors / threads, 1, 4));
+    }
+
+    internal static SessionOptions CreateSessionOptions(int? threads = null)
+    {
+        var options = RapidOcr.GetDefaultSessionOptions(threads ?? SelectThreads(Environment.ProcessorCount));
+        try
+        {
+            foreach (var entry in SessionEntries) options.AddSessionConfigEntry(entry.Key, entry.Value);
+            return options;
+        }
+        catch { options.Dispose(); throw; }
+    }
 }
 
 internal static class OcrQualityPolicy
@@ -15,9 +40,9 @@ internal static class OcrQualityPolicy
     internal static double? RawConfidence(float[]? scores) => scores is { Length: > 0 }
         && scores.All(float.IsFinite) ? scores.Average(x => (double)x) : null;
     internal static bool NeedsReview(IReadOnlyList<OcrWord> words, int width, int height) => words.Count == 0
-        || words.Any(w => w.Evidence?.RawScore is { } score && double.IsFinite(score) && score < .65
+        || words.Any(w => !w.IsColumnIcon && (w.Evidence?.RawScore is { } score && double.IsFinite(score) && score < .65
             || w.Bounds.Height <= 12 && (w.Bounds.Left <= 2 || w.Bounds.Top <= 2
-                || w.Bounds.Right >= width-2 || w.Bounds.Bottom >= height-2));
+                || w.Bounds.Right >= width-2 || w.Bounds.Bottom >= height-2)));
     internal static IReadOnlyList<OcrWord> Choose(IReadOnlyList<OcrWord> primary, IReadOnlyList<OcrWord> alternative)
     {
         if (primary.Count == 0) return alternative;
@@ -91,4 +116,8 @@ public sealed record OcrRecognitionTrace(int InputWidth,int InputHeight,double S
     public double GroupMilliseconds { get; init; }
 }
 public sealed record OcrLineTrace(PixelRect Bounds,bool IsDetectedLine,string? Engine,string? Model,double? RawScore,int TextLength);
-internal sealed record OcrRuntimeStageTrace(string Name, double Milliseconds, int Count = 0);
+internal sealed record OcrRuntimeStageTrace(string Name, double Milliseconds, int Count = 0)
+{
+    public int RegionalFallbackCalls { get; init; }
+    public long RegionalFallbackCropPixels { get; init; }
+}

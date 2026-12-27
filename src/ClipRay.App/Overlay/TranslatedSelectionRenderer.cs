@@ -18,8 +18,7 @@ public static class TranslatedSelectionRenderer
     {
         ArgumentNullException.ThrowIfNull(items);
         var visual = new DrawingVisual();
-        using (var drawing = visual.RenderOpen())
-            foreach (var item in items) DrawItem(drawing, item, 0, 0);
+        using (var drawing = visual.RenderOpen()) DrawPlan(drawing, items, 0, 0);
         var target = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
         target.Render(visual);
         target.Freeze();
@@ -39,10 +38,8 @@ public static class TranslatedSelectionRenderer
         using (var drawing = visual.RenderOpen())
         {
             drawing.DrawImage(BitmapSourceFactory.Create(original), new Rect(0, 0, crop.Width, crop.Height));
-            foreach (var item in items.Where(item => Intersects(selection, item.Bounds)))
-            {
-                DrawItem(drawing, item, crop.Left, crop.Top);
-            }
+            DrawPlan(drawing, items.Where(item => Intersects(selection, item.RenderBounds)).ToArray(),
+                crop.Left, crop.Top);
         }
 
         var target = new RenderTargetBitmap(crop.Width, crop.Height, 96, 96, PixelFormats.Pbgra32);
@@ -56,13 +53,22 @@ public static class TranslatedSelectionRenderer
         return new Bitmap(encoded);
     }
 
-    private static void DrawItem(DrawingContext drawing, InPlaceLayoutItem item, int cropLeft, int cropTop)
+    // The selection window, live window and image export consume this exact
+    // compositor. Finish every erasure before drawing any translated glyphs.
+    internal static void DrawPlan(DrawingContext drawing, IReadOnlyList<InPlaceLayoutItem> items,
+        double cropLeft, double cropTop)
     {
+        foreach (var item in items) DrawErasure(drawing, item, cropLeft, cropTop);
+        foreach (var item in items) DrawText(drawing, item, cropLeft, cropTop);
+    }
+
+    private static void DrawErasure(DrawingContext drawing, InPlaceLayoutItem item,
+        double cropLeft, double cropTop)
+    {
+        var patchBounds = item.PatchBounds;
         var bounds = new Rect(
-            item.Bounds.X - cropLeft,
-            item.Bounds.Y - cropTop,
-            item.Bounds.Width,
-            item.Bounds.Height);
+            patchBounds.X - cropLeft, patchBounds.Y - cropTop,
+            patchBounds.Width, patchBounds.Height);
         if (item.MaskedPatchPng is { Length: > 0 } masked)
         {
             drawing.DrawImage(Decode(masked), bounds);
@@ -83,8 +89,24 @@ public static class TranslatedSelectionRenderer
                 bounds);
         }
 
+    }
+
+    private static void DrawText(DrawingContext drawing, InPlaceLayoutItem item,
+        double cropLeft, double cropTop)
+    {
+        var bounds = new Rect(item.Bounds.X - cropLeft, item.Bounds.Y - cropTop,
+            item.Bounds.Width, item.Bounds.Height);
         var layout = item.TextLayout ?? TranslationTextLayoutPolicy.CreatePreview(item.Bounds.Height);
         if (!layout.ShouldRender) return;
+        if (layout.RenderPlan is { } plan)
+        {
+            drawing.PushTransform(new TranslateTransform(bounds.X, bounds.Y));
+            drawing.PushClip(new RectangleGeometry(new Rect(0, 0, bounds.Width, bounds.Height)));
+            drawing.DrawDrawing(plan.Drawing);
+            drawing.Pop();
+            drawing.Pop();
+            return;
+        }
         var text = TranslationTextLayoutPolicy.Format(item.Text, bounds.Width, layout,
             new SolidColorBrush(System.Windows.Media.Color.FromArgb(item.ForegroundColor.A,
                 item.ForegroundColor.R, item.ForegroundColor.G, item.ForegroundColor.B)));
@@ -97,7 +119,8 @@ public static class TranslatedSelectionRenderer
                 bounds.Height / 2));
         }
         drawing.PushClip(new RectangleGeometry(new Rect(0, 0, bounds.Width, bounds.Height)));
-        drawing.DrawText(text, new System.Windows.Point(0, 0));
+        var originY = layout.BaselineOffsetPixels is { } baseline ? baseline - text.Baseline : 0;
+        drawing.DrawText(text, new System.Windows.Point(0, originY));
         drawing.Pop();
         if (Math.Abs(layout.RotationDegrees) > 0.001) drawing.Pop();
         drawing.Pop();

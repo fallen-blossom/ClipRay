@@ -84,28 +84,42 @@ public sealed class CompletedOutputStore
             var proof = ReceiptPath(full);
             if (!File.Exists(full)) { reason = "output-missing"; return false; }
             if (!File.Exists(proof)) { reason = "completion-receipt-missing"; return false; }
-            if (!IsOrdinaryPath(full) || !IsOrdinaryPath(proof)) { reason = "output-or-receipt-unsafe"; return false; }
-            var proofInfo = new FileInfo(proof);
-            if (proofInfo.Length > 16_384) { reason = "completion-receipt-invalid"; return false; }
-            var record = JsonSerializer.Deserialize<CompletedOutputReceipt>(File.ReadAllText(proof));
+            if (!TryReadReceipt(full, kind, out var record, out reason)) return false;
             var info = new FileInfo(full);
-            if (record is null || record.Schema != 1 || record.State != "saved" || record.Kind != kind
-                || !string.Equals(record.Path, full, StringComparison.OrdinalIgnoreCase) || !IsOrdinaryPath(record.Path)
-                || record.Size <= 0) { reason = "completion-receipt-invalid"; return false; }
-            if (record.Size != info.Length || record.WrittenUtc != info.LastWriteTimeUtc)
+            if (record!.Size != info.Length || record.WrittenUtc != info.LastWriteTimeUtc)
             { reason = "output-metadata-changed"; return false; }
             if (record.WrittenUtc >= cutoff) { reason = "within-retention"; return false; }
-            if (record.Sha256?.Length != 64) { reason = "completion-receipt-invalid"; return false; }
             if (!string.Equals(record.Sha256, HashFile(full), StringComparison.OrdinalIgnoreCase))
             { reason = "output-content-changed"; return false; }
             receipt = record;
             reason = "completed-expired";
             return true;
         }
-        catch { return false; }
+        catch { reason = "receipt-unavailable"; return false; }
     }
 
-    public static string ReceiptPath(string file) => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(file)!, ".clipray-completed", System.IO.Path.GetFileName(file) + ".json");
+    internal static bool TryReadReceipt(string file, CleanupFileKind kind,
+        out CompletedOutputReceipt? receipt, out string reason)
+    {
+        receipt = null;
+        var proof = ReceiptPath(file);
+        if (!IsOrdinaryPath(file) || !IsOrdinaryPath(proof)) { reason = "output-or-receipt-unsafe"; return false; }
+        try
+        {
+            reason = "completion-receipt-invalid";
+            if (new FileInfo(proof).Length > 16_384) return false;
+            var record = JsonSerializer.Deserialize<CompletedOutputReceipt>(File.ReadAllText(proof));
+            if (record is null || record.Schema != 1 || record.State != "saved" || record.Kind != kind
+                || !string.Equals(record.Path, file, StringComparison.OrdinalIgnoreCase) || record.Size <= 0
+                || record.Sha256 is not { Length: 64 } || !record.Sha256.All(Uri.IsHexDigit)) return false;
+            receipt = record;
+            return true;
+        }
+        catch { reason = "receipt-unavailable"; return false; }
+    }
+
+    internal const string ReceiptDirectoryName = ".clipray-completed";
+    public static string ReceiptPath(string file) => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(file)!, ReceiptDirectoryName, System.IO.Path.GetFileName(file) + ".json");
     private static string HashFile(string file)
     {
         using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);

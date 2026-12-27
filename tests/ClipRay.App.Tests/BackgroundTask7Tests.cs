@@ -74,6 +74,18 @@ internal static partial class BackgroundTask7Tests
             Check(!new InstallExitClient(backend).ConfirmExitAsync(Exe,"shared",TimeSpan.FromMilliseconds(80)).GetAwaiter().GetResult(),"Unsafe exit succeeded: "+failure);
             Check(backend.Handle.Disposed||failure=="access","Exact retained handle leaked: "+failure);
         }
+
+        // A backend can stall before returning an already-completed task.
+        // No WaitAsync timer exists yet during that interval.
+        foreach (var request in new[] { true, false })
+        {
+            var backend = new ExitBackend { StallBeforeReply = request };
+            backend.Handle.StallBeforeWait = !request;
+            Check(!new InstallExitClient(backend).ConfirmExitAsync(Exe, "shared", TimeSpan.FromMilliseconds(10))
+                .GetAwaiter().GetResult(), "A late synchronous response was accepted.");
+            Check(backend.Handle.Disposed && backend.Handle.Waits == (request ? 0 : 1) && backend.FindCalls == 1,
+                "An expired operation advanced to the next step or leaked its process handle.");
+        }
     }
     internal static CleanupPlan Plan(string root)=>new(DateTime.UtcNow.AddDays(1),[new(root,new HashSet<CleanupFileKind>{CleanupFileKind.CompletedImage,CleanupFileKind.CompletedRecording})]);
     private static void SavedProducers()
@@ -84,9 +96,9 @@ internal static partial class BackgroundTask7Tests
         var paths=RecordingOutputPaths.Create(temp.Root,DateTime.Now);Directory.CreateDirectory(Path.GetDirectoryName(paths.PartialPath)!);
         File.WriteAllBytes(paths.PartialPath,[1,2,3]);new RecordingFileMover().Finalize(paths);
         var backend=new Recycle();var cleanup=new CleanupService(recycle:backend);var plan=Plan(temp.Root);
-        var candidates=cleanup.Scan(plan);Check(candidates.Count==3,"Actual PNG/long/video commits did not become eligible.");
-        var result=cleanup.ExecuteCandidates(plan,candidates);
-        Check(result.All(x=>x.Status=="recycled")&&backend.Paths.ToHashSet().SetEquals([image,longImage,paths.FinalPath]),"Saved products did not reach fake recycle.");
+        var result=cleanup.Execute(plan);
+        Check(result.RecycledFileCount==3 && result.DeletedDirectoryCount==1
+            && backend.Paths.SequenceEqual([Path.GetDirectoryName(image)!]),"Saved products did not reach recycle as a single date folder.");
         Check(File.Exists(image)&&File.Exists(longImage)&&File.Exists(paths.FinalPath)&&!File.Exists(paths.PartialPath),"Fake backend changed real outputs or final commit failed.");
     }
     private static void ReceiptFailure()
@@ -96,26 +108,27 @@ internal static partial class BackgroundTask7Tests
         var saved=output.SaveWithDelivery(bitmap);Check(File.Exists(saved.Path)&&saved.DiagnosticFailure=="completed-output-receipt-unavailable","Receipt failure reversed image Saved.");
         var paths=RecordingOutputPaths.Create(temp.Root,DateTime.Now);Directory.CreateDirectory(Path.GetDirectoryName(paths.PartialPath)!);File.WriteAllBytes(paths.PartialPath,[9]);
         new RecordingFileMover{CompletedOutputs=output.CompletedOutputs}.Finalize(paths);
-        Check(File.Exists(paths.FinalPath)&&new CleanupService(recycle:new Recycle()).Scan(Plan(temp.Root)).Count==0,"Unknown successful outputs were removed or claimed complete without proof.");
+        Check(File.Exists(paths.FinalPath)&&new CleanupService(recycle:new Recycle()).Execute(Plan(temp.Root)).DeletedDirectoryCount==0,"Unknown successful outputs were removed or claimed complete without proof.");
     }
     private static void CleanupRecheck()
     {
-        foreach(var change in new[]{"size","same-size","write","receipt-state","cutoff","outside","traversal","kind"})
+        foreach(var change in new[]{"size","same-size","write","receipt-state","cutoff","outside","nested","kind"})
         {
             using var temp=new Temp();using var bitmap=new Bitmap(2,2);var file=new ImageOutputService(temp.Root,false).SavePng(bitmap,DateTime.Now);
-            var recycle=new Recycle();var cleanup=new CleanupService(recycle:recycle);var plan=Plan(temp.Root);var candidate=cleanup.Scan(plan).Single();
+            var recycle=new Recycle();var cleanup=new CleanupService(recycle:recycle);var plan=Plan(temp.Root);
+            Check(CompletedOutputStore.TryReadReceipt(file,CleanupFileKind.CompletedImage,out var receipt,out _),"Fixture lacks a completion receipt.");
             switch(change)
             {
                 case "size":File.AppendAllText(file,"changed");break;
                 case "same-size":var time=File.GetLastWriteTimeUtc(file);var bytes=File.ReadAllBytes(file);bytes[^1]^=1;File.WriteAllBytes(file,bytes);File.SetLastWriteTimeUtc(file,time);break;
                 case "write":File.SetLastWriteTimeUtc(file,DateTime.UtcNow.AddMinutes(1));break;
-                case "receipt-state":File.WriteAllText(CompletedOutputStore.ReceiptPath(file),JsonSerializer.Serialize(candidate.Receipt with{State="pending"}));break;
+                case "receipt-state":File.WriteAllText(CompletedOutputStore.ReceiptPath(file),JsonSerializer.Serialize(receipt! with{State="pending"}));break;
                 case "cutoff":plan=plan with{CutoffUtc=DateTime.UtcNow.AddDays(-31)};break;
-                case "outside":candidate=candidate with{Root=Path.Combine(temp.Root,"other")};break;
-                case "traversal":candidate=candidate with{Path=Path.Combine(Path.GetDirectoryName(file)!,"..",Path.GetFileName(Path.GetDirectoryName(file))!,Path.GetFileName(file))};break;
-                case "kind":candidate=candidate with{Receipt=candidate.Receipt with{Kind=CleanupFileKind.CompletedRecording}};break;
+                case "outside":plan=Plan(Path.Combine(temp.Root,"other"));break;
+                case "nested":Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(file)!,"recovery"));break;
+                case "kind":File.WriteAllText(CompletedOutputStore.ReceiptPath(file),JsonSerializer.Serialize(receipt! with{Kind=CleanupFileKind.CompletedRecording}));break;
             }
-            var results=cleanup.ExecuteCandidates(plan,[candidate]);Check(results.Single().Status=="skipped"&&recycle.Paths.Count==0&&File.Exists(file),"Changed candidate recycled: "+change);
+            var result=cleanup.Execute(plan);Check(result.Items.Single().Status=="skipped"&&recycle.Paths.Count==0&&File.Exists(file),"Changed folder recycled: "+change);
         }
         Check(!CleanupPathPolicy.CanDescend(FileAttributes.Directory|FileAttributes.ReparsePoint),"Reparse policy allowed descent.");
         Check(!CompletedOutputStore.IsOrdinaryPath("\\\\unknown\\share\\file.png"),"Network output accepted.");
@@ -124,28 +137,34 @@ internal static partial class BackgroundTask7Tests
     private static void CleanupContinuation()
     {
         using var temp=new Temp();using var bitmap=new Bitmap(2,2);var output=new ImageOutputService(temp.Root,false);
-        var first=output.SavePng(bitmap,DateTime.Now);var second=output.SavePng(bitmap,DateTime.Now);
-        var historical=Path.Combine(temp.Root,"ClipRay_120000_001.png");File.WriteAllBytes(historical,[1]);
-        var partial=Path.Combine(temp.Root,"ClipRay-Recording_2026-01-01_00-00-00-000.partial.mp4");File.WriteAllBytes(partial,[2]);
+        var today=DateTime.Now.Date;
+        var first=output.SavePng(bitmap,today.AddDays(-3));var second=output.SavePng(bitmap,today.AddDays(-2));
+        var mixed=output.SavePng(bitmap,today.AddDays(-1));
+        var historical=Path.Combine(Path.GetDirectoryName(mixed)!,"ClipRay_120000_001.png");File.WriteAllBytes(historical,[1]);
+        var partialDay=Path.Combine(temp.Root,today.ToString("yyyy-MM-dd"));Directory.CreateDirectory(partialDay);
+        var partial=Path.Combine(partialDay,"ClipRay-Recording_2026-01-01_00-00-00-000.partial.mp4");File.WriteAllBytes(partial,[2]);
         var recovery=Path.Combine(temp.Root,"recovery");Directory.CreateDirectory(recovery);File.WriteAllBytes(Path.Combine(recovery,"000.png"),[3]);
-        var recycle=new Recycle{FailPath=first};var result=new CleanupService(recycle:recycle).Execute(Plan(temp.Root));
-        Check(result.FailedPathCount==1&&result.RecycledFileCount==1&&recycle.Paths.Contains(second)&&File.Exists(historical)&&File.Exists(partial)&&Directory.Exists(recovery),"One failure blocked other saved output or removed protected material.");
-        var status=new CleanupRunStatus(DateTimeOffset.UtcNow,false,result.RecycledFileCount,result.SkippedPathCount,result.FailedPathCount){Items=result.Items};
+        var recycle=new Recycle{FailPath=Path.GetDirectoryName(first)};var result=new CleanupService(recycle:recycle).Execute(Plan(temp.Root));
+        Check(result.FailedPathCount==1&&result.RecycledFileCount==1&&result.DeletedDirectoryCount==1
+            &&recycle.Paths.ToHashSet().SetEquals([Path.GetDirectoryName(first)!,Path.GetDirectoryName(second)!])
+            &&File.Exists(historical)&&File.Exists(partial)&&Directory.Exists(recovery),"A folder failure blocked the next day or allowed a mixed folder to be recycled.");
+        var status=new CleanupRunStatus(DateTimeOffset.UtcNow,false,result.RecycledFileCount,result.SkippedPathCount,result.FailedPathCount)
+            {Items=result.Items, RecycledDirectoryCount=result.DeletedDirectoryCount};
         var store=new CleanupRunStatusStore(Path.Combine(temp.Root,"status.json"));store.Write(status);
-        Check(store.Load()?.Items.Count==result.Items.Count,"Per-path outcomes lost at persistence.");
+        Check(store.Load() is { RecycledDirectoryCount: 1 } loaded && loaded.Items.Count==result.Items.Count,"Folder outcomes lost at persistence.");
     }
     private static void CleanupCoordination()
     {
         using var temp=new Temp();using var bitmap=new Bitmap(2,2);var file=new ImageOutputService(temp.Root,false).SavePng(bitmap,DateTime.Now);
-        var recycle=new Recycle();var cleanup=new CleanupService(recycle:recycle);var plan=Plan(temp.Root);var candidate=cleanup.Scan(plan).Single();
-        Task<IReadOnlyList<CleanupPathOutcome>> work;
+        var recycle=new Recycle();var cleanup=new CleanupService(recycle:recycle);var plan=Plan(temp.Root);
+        Task<CleanupResult> work;
         using(var lease=CompletedOutputStore.EnterDirectory(Path.GetDirectoryName(file)!))
         {
-            work=Task.Run(()=>cleanup.ExecuteCandidates(plan,[candidate]));Thread.Sleep(60);
+            work=Task.Run(()=>cleanup.Execute(plan));Thread.Sleep(60);
             Check(!work.IsCompleted&&recycle.Paths.Count==0,"Cleanup bypassed the product directory owner.");
             File.AppendAllText(file,"replacement");
         }
-        Check(work.GetAwaiter().GetResult().Single().Status=="skipped"&&recycle.Paths.Count==0,"Waited cleanup did not recheck.");
+        Check(work.GetAwaiter().GetResult().Items.Single().Status=="skipped"&&recycle.Paths.Count==0,"Waited cleanup did not recheck.");
     }
     private static void UninstallFake()
     {
@@ -162,7 +181,7 @@ internal static partial class BackgroundTask7Tests
     private static void PriorCleanupCompanions()
     {
         foreach(var name in new[]{"DeletesOnlyExpiredCompletedClipRayOutputs","IncludesDedicatedLongCaptureOutputInCleanup",
-            "KeepsCleanupBoundaryIncompleteRecoveryAndUnrelatedFiles","DeduplicatesCleanupRootsAndRemovesOnlyEmptyDateFolders",
+            "KeepsCleanupBoundaryIncompleteRecoveryAndUnrelatedFiles","DeduplicatesCleanupRootsAndRecyclesOnlyOwnedDateFolders",
             "KeepsOwnedLookingFilesBelowNonDateSubdirectories","RejectsReparsePointTraversalDuringCleanup","ContinuesCleanupAfterALockedFileFailure",
             "DoesNotBuildAScheduledCleanupPlanWhileDisabled","RoundTripsPrivacySafeCleanupRunStatus","FormatsLastCleanupExecutionForSettings"})
             typeof(Program).GetMethod(name,System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,null);
@@ -184,20 +203,18 @@ internal static partial class BackgroundTask7Tests
     }
     private static void RecycleAdapter()
     {
-        using var temp=new Temp();var file=Path.Combine(temp.Root,"owned-file.png");File.WriteAllBytes(file,[1]);
+        using var temp=new Temp();var directory=Path.Combine(temp.Root,"outputs");Directory.CreateDirectory(directory);
         foreach(var phase in new[]{"success","flags","delete","perform","aborted-check","aborted"})
         {
             var operation=new RecycleOperation{Failure=phase};var backend=new WindowsCleanupRecycleBackend(()=>operation);
-            var failed=false;try{backend.RecycleFile(file);}catch{failed=true;}
-            Check(failed==(phase!="success")&&operation.Disposed&&File.Exists(file),"Recycle adapter failed-open: "+phase);
-            Check(operation.Flags==0x00180404&&(operation.Flags&0x10)==0&&(operation.Path is null)==(phase=="flags"),"Recycle-only/silent/noerror/earlyfailure contract changed.");
+            var failed=false;try{backend.RecycleDirectory(directory);}catch{failed=true;}
+            Check(failed==(phase!="success")&&operation.Disposed&&Directory.Exists(directory),"Recycle adapter failed-open: "+phase);
+            Check(operation.Flags==0x00180404&&(operation.Flags&0x10)==0&&operation.Path==(phase=="flags"?null:directory),"Recycle-only/silent/noerror/earlyfailure contract changed.");
         }
-        var directory=Path.Combine(temp.Root,"outputs");Directory.CreateDirectory(directory);var whole=new RecycleOperation();
-        new WindowsCleanupRecycleBackend(()=>whole).RecycleDirectory(directory);
-        Check(whole.Path==directory&&whole.Disposed&&Directory.Exists(directory),"Explicit whole-output recycle bypassed the strict adapter.");
     }
     private sealed class ExitBackend:IInstallExitBackend
     {
+        public bool StallBeforeReply;
         public string Failure="";public int FindCalls,Requests;public bool NoTarget;public ExitHandle Handle=new(new(42,10,Exe));
         public InstallProcessInventory Find(string path)
         {
@@ -207,6 +224,7 @@ internal static partial class BackgroundTask7Tests
         }
         public async Task<InstallExitResponse?> RequestAsync(string scope,InstallExitRequest request,TimeSpan timeout,CancellationToken token)
         {
+            if (StallBeforeReply) Thread.Sleep(timeout + TimeSpan.FromMilliseconds(20));
             Requests++;if(Failure=="legacy")return null;if(Failure=="timeout")await Task.Delay(timeout+TimeSpan.FromMilliseconds(20),token);
             Handle.Exited=Failure!="alive";
             return new(1,Failure=="wrong-id"?Guid.NewGuid():request.RequestId,Failure=="wrong-target"?request.Target with{StartUtcTicks=11}:request.Target,Failure=="cancelled"?"cancelled-or-busy":"retired");
@@ -215,13 +233,19 @@ internal static partial class BackgroundTask7Tests
     private sealed class ExitHandle(InstallProcessIdentity identity):IInstallProcessHandle
     {
         public InstallProcessIdentity Identity=>identity;public bool Exited=true,Disposed;public int Waits;
-        public Task<bool> WaitForExitAsync(TimeSpan timeout,CancellationToken token){Waits++;return Task.FromResult(Exited);}
+        public bool StallBeforeWait;
+        public Task<bool> WaitForExitAsync(TimeSpan timeout, CancellationToken token)
+        {
+            Waits++;
+            if (StallBeforeWait) Thread.Sleep(timeout + TimeSpan.FromMilliseconds(20));
+            return Task.FromResult(Exited);
+        }
         public void Dispose()=>Disposed=true;
     }
     internal sealed class Recycle:ICleanupRecycleBackend
     {
         public List<string> Paths=[];public string? FailPath;
-        public void RecycleFile(string path){Paths.Add(path);if(path==FailPath)throw new IOException("fake recycle unavailable");}
+        public void RecycleDirectory(string path){Paths.Add(path);if(path==FailPath)throw new IOException("fake recycle unavailable");}
     }
     private sealed class UninstallBackend:IUninstallCleanupBackend
     {

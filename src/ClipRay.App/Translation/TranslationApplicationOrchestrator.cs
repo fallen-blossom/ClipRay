@@ -35,17 +35,30 @@ public sealed record TranslationBatchOutcome(
     IReadOnlyList<TranslationResult> Results,
     TranslationExecutionTrace Trace);
 
+public sealed record OverlayTranslationCheckpoint(string TargetLanguage, ApplicationTranslationOutcome Outcome);
+
 public sealed record TranslationPipelineTelemetry(
     long OcrMilliseconds,
     long TranslationMilliseconds,
     long LayoutMilliseconds,
-    long TotalMilliseconds);
+    long TotalMilliseconds)
+{
+    // OcrMilliseconds retains its historical recognition + grouping meaning.
+    public long RecognitionMilliseconds { get; init; }
+    public long GroupingMilliseconds => Math.Max(0, OcrMilliseconds - RecognitionMilliseconds);
+    public long BackgroundPreparationMilliseconds { get; init; }
+    public long ProviderMilliseconds { get; init; }
+    public OcrStageTiming? OcrStages { get; init; }
+}
 
 public sealed record WorkbenchRecognitionOutcome(bool IsSuccess, string Status,
     IReadOnlyList<OcrTextBlock> Blocks, IReadOnlyList<VisualTextRegion> Regions);
 
 public sealed class TranslationApplicationOrchestrator
 {
+    // Continuous live capture keeps the platform's normal background scheduling.
+    internal InteractiveTranslationWork? InteractiveWork { get; init; } = InteractiveTranslationWork.Current;
+
     private readonly Func<Bitmap, CancellationToken, Task<OcrRecognitionResult>> _recognize;
     private readonly Func<TranslationRouteKind, IReadOnlyList<TranslationRequest>, CancellationToken,
         Task<TranslationBatchOutcome>> _translate;
@@ -85,6 +98,8 @@ public sealed class TranslationApplicationOrchestrator
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(scope);
+        cancellationToken.ThrowIfCancellationRequested();
+        using var work = InteractiveWork?.Enter();
         using var explicitOcr = windowsLanguage is null ? null : OcrService.CreateForWindowsLanguage(windowsLanguage);
         var ocr = explicitOcr is null
             ? await _recognize(source, cancellationToken).ConfigureAwait(false)
@@ -93,7 +108,7 @@ public sealed class TranslationApplicationOrchestrator
         if (!ocr.IsSuccess) return new(false, ocr.Status, ocr.Blocks, []);
         var blocks = scope(ocr.Blocks);
         if (blocks.Count == 0) return new(false, "ocr-empty", blocks, []);
-        return new(true, "completed", blocks, VisualTextRegionBuilder.Build(blocks, source));
+        return new(true, "completed", blocks, VisualTextRegionBuilder.BuildCore(blocks, source, InteractiveWork, cancellationToken));
     }
 
     // One request binds the provider's positional result to one stable region identity.
@@ -127,6 +142,7 @@ public sealed class TranslationApplicationOrchestrator
             : new TranslationResult(true, region.SourceText, "machine-preserved")).ToArray();
         try
         {
+            using var work = InteractiveWork?.Enter();
             var plan = _buildLayout is null ? InPlaceLayoutService.BuildRegionPlan(source, regions, results)
                 : new InPlaceLayoutPlan(_buildLayout(source, regions, results), []);
             cancellationToken.ThrowIfCancellationRequested();
@@ -163,12 +179,18 @@ public sealed class TranslationApplicationOrchestrator
         Func<IReadOnlyList<OcrTextBlock>, IReadOnlyList<OcrTextBlock>> scope,
         Action<TranslationPipelineStage>? progress,
         Action<TranslationPipelineTelemetry>? telemetry,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ApplicationTranslationOutcome? previousOutcome = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(scope);
         var total = Stopwatch.StartNew();
         long ocrMilliseconds = 0;
+        long recognitionMilliseconds = 0;
+        OcrStageTiming? ocrStages = null;
+        long preparationMilliseconds = 0;
+        long providerMilliseconds = 0;
+        SourceMeasurementScope? measurements = null;
         long translationMilliseconds = 0;
         long layoutMilliseconds = 0;
 
@@ -181,7 +203,13 @@ public sealed class TranslationApplicationOrchestrator
                     ocrMilliseconds,
                     translationMilliseconds,
                     layoutMilliseconds,
-                    total.ElapsedMilliseconds));
+                    total.ElapsedMilliseconds)
+                {
+                    RecognitionMilliseconds = recognitionMilliseconds,
+                    BackgroundPreparationMilliseconds = preparationMilliseconds,
+                    ProviderMilliseconds = providerMilliseconds,
+                    OcrStages = ocrStages
+                });
             }
             catch
             {
@@ -190,33 +218,54 @@ public sealed class TranslationApplicationOrchestrator
             return outcome;
         }
 
-        progress?.Invoke(TranslationPipelineStage.Ocr);
         var stage = Stopwatch.StartNew();
-        var ocr = await _recognize(source, cancellationToken).ConfigureAwait(false);
-        ocrMilliseconds = stage.ElapsedMilliseconds;
-        TranslationPipelineTrace.RecordProjected("ocr_completed", () => new
+        cancellationToken.ThrowIfCancellationRequested();
+        using var preparation = InteractiveWork?.Enter();
+        var recovering = previousOutcome is { Regions.Count: > 0 }
+            && previousOutcome.Regions.Count == previousOutcome.Results.Count
+            && previousOutcome.Results.Any(static result => !result.IsSuccess);
+        IReadOnlyList<OcrTextBlock> blocks;
+        IReadOnlyList<VisualTextRegion> regions;
+        if (recovering)
         {
-            ocr.IsSuccess, ocr.Status,
-            blocks = ocr.Blocks.Select((block, index) => new
-            {
-                index, block.Text, block.Bounds, block.Words
-            }).ToArray()
-        });
-        if (!ocr.IsSuccess)
-            return Complete(Failure(TranslationPipelineStage.Ocr, ocr.Status, ocr.Blocks));
-
-        var blocks = scope(ocr.Blocks);
-        TranslationPipelineTrace.RecordProjected("scope_completed", () => new
+            blocks = previousOutcome!.OcrBlocks;
+            regions = previousOutcome.Regions;
+        }
+        else
         {
-            blocks = blocks.Select((block, index) => new
+            progress?.Invoke(TranslationPipelineStage.Ocr);
+            var ocr = await _recognize(source, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            recognitionMilliseconds = ocrMilliseconds = stage.ElapsedMilliseconds;
+            ocrStages = ocr.Timing;
+            TranslationPipelineTrace.RecordProjected("ocr_completed", () => new
             {
-                index, block.Text, block.Bounds, block.Words
-            }).ToArray()
-        });
-        if (blocks.Count == 0)
-            return Complete(Failure(TranslationPipelineStage.Scope, "ocr-empty", blocks));
+                ocr.IsSuccess, ocr.Status,
+                blocks = ocr.Blocks.Select((block, index) => new
+                {
+                    index, block.Text, block.Bounds, block.Words
+                }).ToArray()
+            });
+            if (!ocr.IsSuccess)
+                return Complete(Failure(TranslationPipelineStage.Ocr, ocr.Status, ocr.Blocks));
 
-        var regions = VisualTextRegionBuilder.Build(blocks, source);
+            progress?.Invoke(TranslationPipelineStage.Scope);
+            cancellationToken.ThrowIfCancellationRequested();
+            blocks = scope(ocr.Blocks);
+            TranslationPipelineTrace.RecordProjected("scope_completed", () => new
+            {
+                blocks = blocks.Select((block, index) => new
+                {
+                    index, block.Text, block.Bounds, block.Words
+                }).ToArray()
+            });
+            if (blocks.Count == 0)
+                return Complete(Failure(TranslationPipelineStage.Scope, "ocr-empty", blocks));
+
+            using (InteractiveWork is { } work ? work.EnterCompute() : default)
+            using (measurements = new SourceMeasurementScope())
+                regions = VisualTextRegionBuilder.BuildCore(blocks, source, InteractiveWork, cancellationToken);
+        }
         TranslationPipelineTrace.RecordProjected("regions_grouped", () => regions.Select((region, index) => new
         {
             index, region.Id, region.SourceText, region.Bounds,
@@ -224,37 +273,108 @@ public sealed class TranslationApplicationOrchestrator
             lines = region.Lines.Select(line => new { line.Text, line.Bounds, line.Words }).ToArray(),
             region.OriginalOcrWords, region.SharesParentOcrEvidence
         }).ToArray());
-        var model = DeepSeekModels.Flash;
-        var requests = VisualTranslationRequestFactory.Create(regions, targetLanguage, model);
-        // Scope/grouping/style extraction are local recognition work too. Include
-        // them in the stage that the user is actually waiting on.
-        ocrMilliseconds = stage.ElapsedMilliseconds;
+        if (regions.Count == 0)
+            return Complete(Failure(TranslationPipelineStage.Scope, "ocr-empty", blocks));
+        var requests = VisualTranslationRequestFactory.Create(regions, targetLanguage, DeepSeekModels.Flash);
+        if (!recovering) ocrMilliseconds = stage.ElapsedMilliseconds;
+        // Leave the original slots in the layout. Removing a leading icon can
+        // change the classification and font weight of neighbouring labels.
+        var results = recovering
+            ? previousOutcome!.Results.Select(static result => result with { CostEstimate = null }).ToArray()
+            : new TranslationResult[requests.Length];
+        if (!recovering)
+            for (var i = 0; i < regions.Count; i++)
+                if (OcrColumnIcons.OwnsRegion(regions[i]))
+                    results[i] = new(true, regions[i].SourceText, "source-preserved");
+        var pending = Enumerable.Range(0, requests.Length)
+            .Where(index => results[index]?.IsSuccess != true).ToArray();
+        var pendingRequests = pending.Length == requests.Length ? requests : pending.Select(index => requests[index]).ToArray();
         TranslationPipelineTrace.RecordProjected("translation_requests", () => new
         {
             route = route.ToString(), target_language = targetLanguage,
-            region_ids = regions.Select(static region => region.Id).ToArray(),
-            requests = TranslationPipelineTrace.ProjectRequests(requests)
+            region_ids = pending.Select(index => regions[index].Id).ToArray(),
+            requests = TranslationPipelineTrace.ProjectRequests(pendingRequests)
         });
+        cancellationToken.ThrowIfCancellationRequested();
         progress?.Invoke(TranslationPipelineStage.Translation);
         stage.Restart();
-        var translation = await _translate(route, requests, cancellationToken).ConfigureAwait(false);
-        var results = translation.Results;
+        async Task<TranslationBatchOutcome> TranslatePendingAsync()
+        {
+            if (pending.Length == 0) return new([], new(route, 0, 0, 0));
+            var translated = await _translate(route, pendingRequests, cancellationToken).ConfigureAwait(false);
+            providerMilliseconds = stage.ElapsedMilliseconds;
+            return translated;
+        }
+
+        var pendingTranslation = TranslatePendingAsync();
+        InPlaceLayoutService.PreparedPixels?[]? prepared = null;
+        if (_buildLayout is null && !recovering && !pendingTranslation.IsCompleted)
+        {
+            // Join before any caller can dispose the image. A speculative failure
+            // falls back to ordinary composition after collecting provider usage.
+            prepared = await Task.Run(() =>
+            {
+                var clock = Stopwatch.StartNew();
+                try
+                {
+                    using var compute = InteractiveWork is { } work ? work.EnterCompute() : default;
+                    using var scope = new SourceMeasurementScope(measurements);
+                    return InPlaceLayoutService.PrepareIsolated(source, regions, requests, cancellationToken, pendingTranslation);
+                }
+                catch (Exception) { return null; }
+                finally { preparationMilliseconds = clock.ElapsedMilliseconds; }
+            }).ConfigureAwait(false);
+        }
+        // End the CPU burst before waiting for the network or a model worker.
+        // The using declaration also covers all early returns and cancellations.
+        preparation?.Dispose();
+        var translation = await pendingTranslation.ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var countMismatch = translation.Results.Count != pending.Length;
+        for (var index = 0; index < pending.Length; index++)
+        {
+            var originalIndex = pending[index];
+            var result = countMismatch
+                ? new TranslationResult(false, string.Empty, "translation-count-mismatch")
+                : translation.Results[index];
+            // Requests join OCR line breaks. A genuine preservation must map
+            // back to the original physical lines, never redraw reflowed text.
+            results[originalIndex] = result.SemanticOutcome == TranslationSemanticOutcome.IntentionallyPreserved
+                && string.Equals(result.Text, requests[originalIndex].OcrText, StringComparison.Ordinal)
+                    ? result with { Text = regions[originalIndex].SourceText }
+                    : result;
+        }
         TranslationPipelineTrace.RecordProjected("translation_outputs", () => new
         {
             results = TranslationPipelineTrace.ProjectResults(results), translation.Trace
         });
         translationMilliseconds = stage.ElapsedMilliseconds;
-        if (results.Count != regions.Count)
-            return Complete(new(false, TranslationPipelineStage.Translation, "translation-count-mismatch", blocks, regions, results, [], ExecutionTrace: translation.Trace));
+        var failureStatus = countMismatch ? "translation-count-mismatch" : "translation-failed";
+        if (recovering && pending.All(index => !results[index].IsSuccess))
+            return Complete(previousOutcome! with
+            {
+                IsSuccess = false,
+                FailureStage = TranslationPipelineStage.Translation,
+                Status = failureStatus,
+                Results = results,
+                ExecutionTrace = translation.Trace,
+            });
+        if (!recovering && pending.Length > 0 && pending.All(index => !results[index].IsSuccess))
+            return Complete(new(false, TranslationPipelineStage.Translation, failureStatus,
+                blocks, regions, results, [], ExecutionTrace: translation.Trace));
 
         IReadOnlyList<InPlaceLayoutItem> layout;
         IReadOnlyList<InPlaceLayoutRejection> layoutRejections = [];
         try
         {
+            using var layoutWork = InteractiveWork?.Enter();
+            using var compute = InteractiveWork is { } layoutOwner ? layoutOwner.EnterCompute() : default;
+            progress?.Invoke(TranslationPipelineStage.Layout);
             stage.Restart();
             if (_buildLayout is null)
             {
-                var plan = InPlaceLayoutService.BuildRegionPlan(source, regions, results);
+                using var measurementScope = new SourceMeasurementScope(measurements);
+                var plan = InPlaceLayoutService.BuildRegionPlan(source, regions, results, requests, prepared);
                 layout = plan.Items;
                 layoutRejections = plan.Rejections;
             }
@@ -262,18 +382,19 @@ public sealed class TranslationApplicationOrchestrator
             {
                 layout = _buildLayout(source, regions, results);
             }
+            cancellationToken.ThrowIfCancellationRequested();
             layoutMilliseconds = stage.ElapsedMilliseconds;
         }
-        catch (Exception)
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
             layoutMilliseconds = stage.ElapsedMilliseconds;
-            return Complete(new(false, TranslationPipelineStage.Layout, "layout-failed", blocks, regions, results, [], ExecutionTrace: translation.Trace));
+            return Complete(new(false, TranslationPipelineStage.Layout, "layout-failed", blocks, regions, results,
+                recovering ? previousOutcome!.LayoutItems : [], ExecutionTrace: translation.Trace));
         }
         var success = results.All(static result => result.IsSuccess);
-        var requiredLayoutCount = InPlaceLayoutService.CountRequiredOverlays(regions, results);
         var layoutComplete = _buildLayout is null
             ? InPlaceLayoutService.HasCompleteCoverage(regions, results, layout, layoutRejections)
-            : layout.Count == requiredLayoutCount;
+            : layout.Count == InPlaceLayoutService.CountRequiredOverlays(regions, results);
         if (success && !layoutComplete)
         {
             return Complete(new(false, TranslationPipelineStage.Layout, "layout-incomplete", blocks, regions, results, layout, layoutRejections, translation.Trace));
@@ -281,7 +402,7 @@ public sealed class TranslationApplicationOrchestrator
         return Complete(new(
             success,
             success ? TranslationPipelineStage.None : TranslationPipelineStage.Translation,
-            success ? "completed" : "translation-failed",
+            success ? "completed" : failureStatus,
             blocks,
             regions,
             results,

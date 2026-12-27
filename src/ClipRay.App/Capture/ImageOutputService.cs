@@ -67,8 +67,8 @@ public sealed class ImageOutputService
         try { diagnostics?.RecordSaveInput(bitmap.Size); }
         catch { diagnosticFailure = "diagnostic-unavailable"; }
         var folder = LocalPathPolicy.RequireLocal(Path.Combine(_outputRoot, timestamp.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)));
-        Directory.CreateDirectory(folder);
         using var outputLease = CompletedOutputStore.EnterDirectory(folder);
+        Directory.CreateDirectory(folder);
 
         var label = _kind == OutputArtifactKind.LongCapture ? "LongCapture" : "Screenshot";
         var fileName = $"ClipRay-{label}_{timestamp:yyyy-MM-dd_HH-mm-ss-fff}";
@@ -122,6 +122,8 @@ public sealed class ImageOutputService
                 }
                 catch { diagnosticFailure = "diagnostic-readback-unavailable"; }
             }
+            if (diagnosticFailure is not null)
+                MediaDeliveryTrace.Record("image_saved_diagnostic_unavailable", Path.GetFileName(path), new { Reason = diagnosticFailure });
             return new(path, diagnosticFailure);
         }
     }

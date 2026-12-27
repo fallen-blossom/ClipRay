@@ -28,6 +28,7 @@ public sealed class MediaFoundationRecorder : IMediaFoundationRecorder
     private readonly IRecordingEncoderBackend _backend;
     private readonly RecordingFaultSignal _faults;
     private Task? _startTask, _stopTask;
+    private bool _hasVideo;
     public MediaFoundationRecorder(RecordingOutputPaths paths, int width, int height, AudioCaptureFormat? audioFormat,
         RecordingVideoOptions? videoOptions = null, bool preferGpuInput = false)
         : this(paths, new NativeRecordingEncoderBackend(paths,width,height,audioFormat,videoOptions,preferGpuInput), new RecordingFaultSignal()) { }
@@ -68,7 +69,11 @@ public sealed class MediaFoundationRecorder : IMediaFoundationRecorder
             }
         }));
     }
-    public ValueTask WriteVideoAsync(VideoRecordingSample sample) => WriteAsync(() => _backend.WriteVideo(sample),"video-encode");
+    public ValueTask WriteVideoAsync(VideoRecordingSample sample) => WriteAsync(() =>
+    {
+        _backend.WriteVideo(sample);
+        _hasVideo = true;
+    }, "video-encode");
     public ValueTask WriteAudioAsync(AudioRecordingSample sample) => WriteAsync(() => _backend.WriteAudio(sample),"audio-encode");
     public Task StopAsync()
     {
@@ -77,11 +82,25 @@ public sealed class MediaFoundationRecorder : IMediaFoundationRecorder
     private Task StopCoreAsync()
     {
         var errors = new List<string>(); var encoded = false; var saved = false;
+        var missingVideo = _backend.BeganWriting && !_hasVideo;
+        RecordingFault? resultFault = missingVideo
+            ? new("video-empty", new InvalidOperationException("recording-has-no-video-samples"))
+            : null;
         try
         {
-            if (_backend.BeganWriting) { _backend.FinalizeEncoding(); encoded = true; }
+            if (_backend.BeganWriting)
+            {
+                // A started writer may contain recoverable audio. Give it a chance to finish
+                // the partial file, but publish a recording only after a successful video write.
+                _backend.FinalizeEncoding();
+                encoded = _hasVideo;
+            }
         }
-        catch(Exception error) { _faults.TrySet("encoder-finalize",error); }
+        catch (Exception error)
+        {
+            if (missingVideo) resultFault = new("encoder-finalize", error);
+            else _faults.TrySet("encoder-finalize", error);
+        }
         void Release(string name, Action release)
         { try { release(); } catch(Exception error) { errors.Add($"{name}:0x{unchecked((uint)error.HResult):X8}"); } }
         Release("writer-release", _backend.ReleaseWriter);
@@ -93,7 +112,7 @@ public sealed class MediaFoundationRecorder : IMediaFoundationRecorder
             catch(Exception error) { _faults.TrySet("file-commit",error); }
         }
         _gate.Dispose();
-        Report = new(_paths, encoded, saved, _faults.First, errors.ToArray());
+        Report = new(_paths, encoded, saved, _faults.First ?? resultFault, errors.ToArray());
         return Task.CompletedTask;
     }
     public ValueTask DisposeAsync() => new(StopAsync());

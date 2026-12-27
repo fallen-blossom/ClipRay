@@ -35,10 +35,12 @@ internal sealed class LiveTranslationReadingWitness
         return new(entries.ToArray());
     }
 
-    public LiveTranslationReadingWitness RetainUnchanged(LiveTranslationPixelSnapshot current)
+    public LiveTranslationReadingWitness RetainUnchanged(LiveTranslationPixelSnapshot current,
+        LiveTranslationSemanticEvidence? latestEvidence = null)
     {
         var retained=_entries.Where(entry=>entry.Bounds.Right<=current.Width && entry.Bounds.Bottom<=current.Height
-            && current.Hash(entry.Bounds).AsSpan().SequenceEqual(entry.Hash)).ToArray();
+            && current.Hash(entry.Bounds).AsSpan().SequenceEqual(entry.Hash)
+            && latestEvidence?.Contradicts(entry.Item.Region) != true).ToArray();
         return retained.Length==_entries.Length ? this : new(retained);
     }
 

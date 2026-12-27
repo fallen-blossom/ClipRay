@@ -26,9 +26,11 @@ internal sealed class EditPreviewCache : IDisposable
             ClearActive();
             if(!prefix)
             {
+                // Start from the renderer's premultiplied surface. Bitmap(Image)
+                // changes its pixel format and can round anti-aliased pen edges.
+                var empty = EditRenderer.RenderOverlay(source, new EditLayer(layer.Selection));
                 _committed?.Dispose();
-                using var empty=EditRenderer.RenderOverlay(source,new EditLayer(layer.Selection));
-                _committed=new Bitmap(empty);
+                _committed = empty;
                 _operations=[];
             }
             for(var i=_operations.Length;i<operations.Count;i++)
@@ -40,7 +42,12 @@ internal sealed class EditPreviewCache : IDisposable
             &&active.Points.Count>=_points.Length&&_points.Select((p,i)=>p==active.Points[i]).All(x=>x);
         if(!continues)
         {
-            ClearActive();_active=new Bitmap(_committed!);_paint=new();_brush=active.BrushSize;_block=active.BlockSize;
+            ClearActive();
+            var committed = _committed!;
+            _active = committed.Clone(new Rectangle(0, 0, committed.Width, committed.Height), committed.PixelFormat);
+            _paint = new MosaicPaintState();
+            _brush = active.BrushSize;
+            _block = active.BlockSize;
         }
         var added=active.Points.Skip(_points.Length).ToArray();
         if(added.Length>0) { EditRenderer.DrawMosaicStroke(source,_active!,new(added,active.BrushSize,active.BlockSize),layer.Selection,_paint);ActivePoints+=added.Length; }

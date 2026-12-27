@@ -28,6 +28,8 @@ public enum TranslationTextKind
     BrandOrIdentifier,
 }
 
+internal enum VisualCorrection { None, Untranslated, ProtectedContent }
+
 public sealed record TranslationRequest
 {
     public TranslationRequest(
@@ -61,6 +63,7 @@ public sealed record TranslationRequest
     public TranslationTextKind TextKind { get; }
     public string Scene { get; }
     public string TranslationHint { get; }
+    internal VisualCorrection Correction { get; init; }
     public IReadOnlyList<TranslationSourceSpan> SourceSpans { get; init; } = [];
 }
 
@@ -153,7 +156,7 @@ internal sealed class ProtectedTranslationText
     }
 }
 
-public static class TranslationContentIntegrity
+public static partial class TranslationContentIntegrity
 {
     // OCR can join an identifier and its neighboring words. Its digits still
     // have to survive translation even when the surrounding ASCII boundaries do not.
@@ -175,36 +178,61 @@ public static class TranslationContentIntegrity
         @"[A-Z]{2,8}(?:[._-]\d+)+|(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9]*(?:[._-]\d+)+(?![A-Za-z0-9_])",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex HotkeyPattern = new(@"(?<![A-Za-z0-9_])(?:(?:Ctrl|Alt|Shift|Win)(?:\+[A-Za-z0-9]+)+|F(?:[1-9]|1\d|2[0-4]))(?![A-Za-z0-9_])", RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
-    private static readonly string[] CalendarMonthNames =
-        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-    private static readonly Regex[] NamedMonthPatterns = CalendarMonthNames.Select(name => new Regex(
-        // Month names can also be verbs or personal names; require calendar context.
-        $@"\b(?:in|of|on|since|until|by|before|after|during|through|from|to)\s+{name}\b|\b{name}\s+\d+\b|\b\d+(?:st|nd|rd|th)?\s+{name}\b|\b(?:{string.Join('|', CalendarMonthNames)})\s*(?:,|and|or)\s+{name}\b",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)).ToArray();
-    private static readonly Regex[] NumericMonthPatterns = Enumerable.Range(1, 12).Select(month => new Regex(
-        $@"(?<![A-Za-z0-9_]){month}(?=\s*月)", RegexOptions.Compiled | RegexOptions.CultureInvariant)).ToArray();
+    // Month conversions are specific to the local number-integrity check.
+    // Do not compile two dozen calendar expressions for every first cloud call.
+    private static class Calendar
+    {
+        private static readonly string[] CalendarMonthNames =
+            ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        internal static readonly Regex[] NamedMonthPatterns = CalendarMonthNames.Select(name => new Regex(
+            // Month names can also be verbs or personal names; require calendar context.
+            $@"\b(?:in|of|on|since|until|by|before|after|during|through|from|to)\s+{name}\b|\b{name}\s+\d+\b|\b\d+(?:st|nd|rd|th)?\s+{name}\b|\b(?:{string.Join('|', CalendarMonthNames)})\s*(?:,|and|or)\s+{name}\b",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)).ToArray();
+        internal static readonly Regex[] NumericMonthPatterns = Enumerable.Range(1, 12).Select(month => new Regex(
+            $@"(?<![A-Za-z0-9_]){month}(?=\s*月)", RegexOptions.Compiled | RegexOptions.CultureInvariant)).ToArray();
+    }
+
+    // Only a complete numeric reading with a unit symbol is invariant.
+    // Keep sentences, relative ages and unit-bearing captions translatable.
+    [GeneratedRegex(@"\A[+\-−]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:[.,]\d+)?[ \t\u00a0\u202f]*(?:(?:[kKMGTPE]i?)?[Bb](?:/s|ps)?|[kKMG]?Hz|[mkM]?W|[mk]?Wh|mAh|[mk]?V|mA|°[CF]|ms|px|dpi|fps)\z", RegexOptions.CultureInvariant)]
+    private static partial Regex MeasurementPattern();
+
+    internal static bool IsStandaloneVisualLiteral(string text) => IsStandaloneHotkey(text)
+        || (text.Length > 0 && (char.IsAsciiDigit(text[0]) || text[0] is '+' or '-' or '−')
+            && MeasurementPattern().IsMatch(text));
+
+    internal static bool IsStandaloneHotkey(string text) =>
+        HotkeyPattern.Match(text) is { Success: true } match && match.Length == text.Length;
 
     public static bool HasSameInvariants(string source, string translated) =>
         FindMismatch(source, translated) is null;
 
     public static int CountNumbers(string value) => NumberPattern.Matches(value).Count;
 
-    public static TranslationInvariantMismatch? FindMismatch(string source, string translated)
+    internal static TranslationInvariantMismatch? FindProtectedMismatch(string source, string translated)
     {
-        var normalizedNumbers = RemoveMatchingWrittenNumberConversions(source,
-            RemoveMatchingCalendarMonthNumbers(source, translated));
         if (!HasSameMatches(ModelTokenPattern, source, translated)) return TranslationInvariantMismatch.ModelToken;
         if (!HasSameMatches(HotkeyPattern, source, translated)) return TranslationInvariantMismatch.Hotkey;
+        return null;
+    }
+
+    public static TranslationInvariantMismatch? FindMismatch(string source, string translated)
+    {
+        if (FindProtectedMismatch(source, translated) is { } mismatch) return mismatch;
+        var normalizedNumbers = RemoveMatchingWrittenNumberConversions(source,
+            RemoveMatchingCalendarMonthNumbers(source, translated));
+        if (ClockTranslationIntegrity.Equivalent(source, translated) is { } sameClock)
+            return sameClock ? null : TranslationInvariantMismatch.Number;
         if (!HasSameMatches(NumberPattern, source, normalizedNumbers)) return TranslationInvariantMismatch.Number;
         return null;
     }
 
     private static string RemoveMatchingCalendarMonthNumbers(string source, string translated)
     {
-        for (var index = 0; index < NamedMonthPatterns.Length; index++)
+        for (var index = 0; index < Calendar.NamedMonthPatterns.Length; index++)
         {
-            var count = NamedMonthPatterns[index].Matches(source).Count;
-            if (count > 0) translated = NumericMonthPatterns[index].Replace(translated, string.Empty, count);
+            var count = Calendar.NamedMonthPatterns[index].Matches(source).Count;
+            if (count > 0) translated = Calendar.NumericMonthPatterns[index].Replace(translated, string.Empty, count);
         }
         return translated;
     }

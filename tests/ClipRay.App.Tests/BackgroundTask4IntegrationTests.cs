@@ -12,6 +12,7 @@ using ClipRay.App.Infrastructure;
 using ClipRay.App.Security;
 using ClipRay.App.Settings;
 using ClipRay.App.Translation;
+using Run = System.Windows.Documents.Run;
 using static BackgroundTask3Tests;
 using static BackgroundTask3LifetimeTests;
 
@@ -70,15 +71,18 @@ internal static partial class BackgroundTask4Tests
         ResolveLocalModels = () => [],
         ModelExists = _ => false,
     };
-    private static SettingsWindow Window(AppSettings settings, MemoryStore store, CredentialVault? vault = null, IDeepSeekTranslationProvider? cloud = null)
+    private static SettingsWindow Window(AppSettings settings, MemoryStore store, CredentialVault? vault = null,
+        IDeepSeekTranslationProvider? cloud = null, Func<bool>? loadStartupStatus = null,
+        ICleanupScheduleRegistration? schedule = null, Func<CleanupScheduleRegistrationStatus>? loadScheduleStatus = null)
     {
         typeof(Program).GetMethod("EnsureWpfResources", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, null);
         System.Windows.Application.Current.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-        var window = new SettingsWindow(settings, null, new SettingsApplyCoordinator(store, new NoStartup(), "synthetic.exe"),
+        var window = new SettingsWindow(settings, null, new SettingsApplyCoordinator(store, new NoStartup(),
+            schedule ?? NoOpCleanupScheduleRegistration.Instance, "synthetic.exe"),
             vault ?? new CredentialVault(new Backend(), () => DateTimeOffset.UnixEpoch), () => cloud ?? new Cloud(),
             (_, _) => throw new Exception("Unexpected local provider"), DeepSeekCostSummary.Empty(DateTimeOffset.UnixEpoch),
             () => DeepSeekCostSummary.Empty(DateTimeOffset.UnixEpoch), () => throw new Exception("Unexpected cost reset"),
-            () => new(CleanupScheduleRegistrationState.Missing), () => false, SafeEnvironment(TempRoot()));
+            loadScheduleStatus ?? (() => new(CleanupScheduleRegistrationState.Missing)), loadStartupStatus ?? (() => false), SafeEnvironment(TempRoot()));
         window.DraftDecision = () => SettingsDraftCloseChoice.Cancel;
         window.CredentialDeletionConfirmation = (_, _) => false;
         window.UninstallConfirmation = () => false;
@@ -149,6 +153,120 @@ internal static partial class BackgroundTask4Tests
         }
         finally { CloseFixture(window); }
     }
+    private static void SettingsStatusReadFailures()
+    {
+        var initial = Settings(TempRoot());
+        var pair = Pair();
+        var store = new MemoryStore();
+        var startupUnavailable = true;
+        bool ReadStartup() => startupUnavailable ? throw new IOException("synthetic startup status failure") : false;
+        pair.Backend.FailList = true;
+        var window = Window(initial, store, pair.Vault, loadStartupStatus: ReadStartup);
+        try
+        {
+            var status = Control<TextBlock>(window, "StatusText");
+            Check(status.Text.Contains("Refresh status") && Control<Run>(window, "StartupStateText").Text.Contains("Could not read")
+                && Control<TextBlock>(window, "CredentialSlotStatusText").Text.Contains("Could not read"),
+                "A status read failure prevented opening Settings or implied the missing status was disabled or empty.");
+            var folder = Control<TextBox>(window, "ScreenshotDirectoryBox");
+            folder.Text += "-saved";
+            Click(window, "SaveSettingsButton");
+            Check(store.Saved?.ScreenshotDirectory == folder.Text && !window.HasPendingSettingsDraft
+                && status.Text.Contains("Settings saved") && status.Text.Contains("Refresh status"),
+                "A read failure reversed or misreported a completed settings save.");
+
+            Control<PasswordBox>(window, "CredentialValueBox").Password = C;
+            Click(window, "SaveCredentialButton");
+            Check(pair.Vault.GetForUse("selected-B") == C && status.Text.Contains("Credential verified and saved")
+                && status.Text.Contains("Refresh status"), "Read failure hid the successful replacement.");
+            window.CredentialDeletionConfirmation = (_, _) => true;
+            Click(window, "DeleteCredentialButton");
+            Check(pair.Vault.GetForUse("selected-B") is null && status.Text.Contains("deleted", StringComparison.OrdinalIgnoreCase)
+                && status.Text.Contains("Refresh status"), "Read failure hid the successful deletion.");
+
+            folder.Text += "-and-closed";
+            window.DraftDecision = () => SettingsDraftCloseChoice.Save;
+            var closing = new CancelEventArgs();
+            window.SettingsClosing(window, closing);
+            Check(!closing.Cancel && store.Saved?.ScreenshotDirectory == folder.Text, "A status read failure blocked save-and-close.");
+        }
+        finally { CloseFixture(window); }
+
+        window = Window(store.Saved!, store, pair.Vault, loadStartupStatus: ReadStartup);
+        try
+        {
+            Check(Control<TextBox>(window, "ScreenshotDirectoryBox").Text == store.Saved?.ScreenshotDirectory, "Reopen lost the committed preference.");
+            startupUnavailable = false;
+            pair.Backend.FailList = false;
+            Click(window, "RefreshSettingsButton");
+            Check(Control<TextBlock>(window, "StatusText").Text.Contains("Runtime data refreshed")
+                && Control<Run>(window, "StartupStateText").Text == "Disabled"
+                && Control<TextBlock>(window, "CredentialSlotStatusText").Text.Contains("selected-B): empty"),
+                "Refresh left stale unavailable status after successful retry.");
+        }
+        finally { CloseFixture(window); }
+    }
+
+    private static void CleanupScheduleRepair()
+    {
+        var settings = Settings(TempRoot()) with
+        {
+            CleanupScheduleEnabled = true,
+            CleanupScheduleFrequency = CleanupScheduleFrequency.Weekly,
+            CleanupWeeklyDay = DayOfWeek.Friday,
+            CleanupDailyTime = new TimeOnly(21, 45),
+        };
+        var store = new MemoryStore { Saved = settings, Fail = true };
+        var registration = new RepairableSchedule();
+        var window = Window(settings, store, schedule: registration, loadScheduleStatus: () => new(registration.State));
+        try
+        {
+            var button = Control<Button>(window, "RepairCleanupScheduleButton");
+            var status = Control<TextBlock>(window, "StatusText");
+            var scheduleText = Control<Run>(window, "CleanupScheduleStateText");
+            var repaired = 0;
+            window.CleanupScheduleRepaired += (_, _) => repaired++;
+            Check(button.Visibility == Visibility.Visible && button.IsEnabled && scheduleText.Text.Contains("Repair schedule"),
+                "A missing task had no repair action without an unrelated preference edit.");
+            Click(window, "RefreshSettingsButton");
+            var directory = Control<TextBox>(window, "ScreenshotDirectoryBox");
+            var original = directory.Text;
+            directory.Text += "-draft";
+            Check(!button.IsEnabled, "A repair could apply a draft schedule by accident.");
+            Click(window, "RepairCleanupScheduleButton");
+            Check(registration.Attempts.Count == 0, "Read-only refresh or pending draft triggered a task write.");
+            directory.Text = original;
+
+            Click(window, "RepairCleanupScheduleButton");
+            Check(repaired == 0 && button.IsEnabled && status.Text.Contains("could not be repaired"),
+                "A failed repair reported success or removed the retry action.");
+            registration.State = CleanupScheduleRegistrationState.Mismatched;
+            registration.Fail = false;
+            Click(window, "RefreshSettingsButton");
+            Click(window, "RepairCleanupScheduleButton");
+            Check(repaired == 1 && scheduleText.Text == "Created" && button.Visibility == Visibility.Collapsed
+                && ReferenceEquals(store.Saved, settings) && !window.HasPendingSettingsDraft,
+                "Successful repair did not reflect the task state or rewrote existing preferences.");
+            Check(registration.Attempts.SequenceEqual(new[] { CleanupScheduleOptions.FromSettings(settings), CleanupScheduleOptions.FromSettings(settings) }),
+                "Repair applied different schedule values from the user's saved choices.");
+        }
+        finally { CloseFixture(window); }
+    }
+
+    private sealed class RepairableSchedule : ICleanupScheduleRegistration
+    {
+        internal List<CleanupScheduleOptions> Attempts { get; } = [];
+        internal CleanupScheduleRegistrationState State = CleanupScheduleRegistrationState.Missing;
+        internal bool Fail = true;
+
+        public void Set(CleanupScheduleOptions options, string executablePath)
+        {
+            Attempts.Add(options);
+            if (Fail) throw new IOException("synthetic schedule repair failure");
+            State = CleanupScheduleRegistrationState.Registered;
+        }
+    }
+
     private static void OutputMaintenance()
     {
         var root = TempRoot(); var app = FakeApp(); var s = Settings(root); var blocked = Path.Combine(root, "occupied-file"); File.WriteAllText(blocked, "own fixture");
@@ -171,6 +289,80 @@ internal static partial class BackgroundTask4Tests
         }
         finally { CloseFixture(window); Invoke(app, "ReleaseHotkeys"); }
     }
+    internal static void VerifyGlobalHotkeyPairs()
+    {
+        var settings = Settings(TempRoot()) with
+        {
+            RegionCaptureSecondaryHotkey = GlobalHotkey.Parse("Ctrl+Alt+F1"),
+            CurrentScreenSecondaryHotkey = GlobalHotkey.Parse("Ctrl+Alt+F2"),
+            VirtualDesktopSecondaryHotkey = GlobalHotkey.Parse("Ctrl+Alt+F3"),
+            StartRecordingSecondaryHotkey = GlobalHotkey.Parse("Ctrl+Alt+F4"),
+            StopRecordingSecondaryHotkey = GlobalHotkey.Parse("Ctrl+Alt+F5"),
+        };
+        var app = FakeApp();
+        Set(app, "_settings", settings);
+        var host = new Hotkeys();
+        app.HotkeyHostFactory = () => host;
+        try
+        {
+            Invoke(app, "RegisterHotkeys");
+            var registration = Field<GlobalHotkeyRegistration>(app, "_hotkeyRegistration");
+            void Pair(string id, GlobalHotkey primary, GlobalHotkey secondary)
+            {
+                Check(registration.ActiveFor(id).ToHashSet().SetEquals([primary, secondary])
+                    && host.Active[primary] == host.Active[secondary], $"Different primary and secondary actions for {id}.");
+            }
+            Pair("region", settings.RegionCaptureHotkey, settings.RegionCaptureSecondaryHotkey);
+            Pair("screen", settings.CurrentScreenHotkey, settings.CurrentScreenSecondaryHotkey);
+            Pair("desktop", settings.VirtualDesktopHotkey, settings.VirtualDesktopSecondaryHotkey);
+            Pair("record-start", settings.StartRecordingHotkey, settings.StartRecordingSecondaryHotkey);
+            Pair("record-stop", settings.StopRecordingHotkey, settings.StopRecordingSecondaryHotkey);
+            Check(app.RecordingStartedText("en").Contains("F8 or Ctrl+Alt+F5"), "Active stop keys were missing from the recording hint.");
+            var rejected = GlobalHotkey.Parse("Ctrl+Alt+Y");
+            host.Reject.Add(rejected);
+            Set(app, "_settings", settings with { StopRecordingHotkey = rejected });
+            Invoke(app, "RegisterHotkeys");
+            Check(app.RecordingStartedText("zh-CN").Contains("F8 或 Ctrl+Alt+F5") &&
+                !app.RecordingStartedText("zh-CN").Contains("Ctrl+Alt+Y"), "Hint advertised a rejected replacement.");
+            Invoke(app, "ReleaseHotkeys");
+            Check(app.RecordingStartedText("en").Contains("tray menu") && !app.RecordingStartedText("en").Contains("F8"),
+                "No-key case did not tell the user how to stop.");
+        }
+        finally { Invoke(app, "ReleaseHotkeys"); }
+    }
+
+    internal static void VerifySettingsHotkeyFocus()
+    {
+        var settings = Settings(TempRoot());
+        var app = FakeApp();
+        Set(app, "_settings", settings);
+        var hosts = new List<Hotkeys>();
+        app.HotkeyHostFactory = () => { var host = new Hotkeys(); hosts.Add(host); return host; };
+        Invoke(app, "RegisterHotkeys");
+        var window = Window(settings, new MemoryStore());
+        app.AttachSettingsWindow(window);
+        try
+        {
+            var box = Control<TextBox>(window, "RegionHotkeyBox");
+            void FocusEvent(bool entering) => box.RaiseEvent(new System.Windows.Input.KeyboardFocusChangedEventArgs(
+                System.Windows.Input.Keyboard.PrimaryDevice, 0, entering ? null : box, entering ? box : null)
+                { RoutedEvent = entering ? UIElement.GotKeyboardFocusEvent : UIElement.LostKeyboardFocusEvent });
+            Check(hosts.Single().Active.ContainsKey(settings.RegionCaptureHotkey), "Opening settings lost region capture.");
+            FocusEvent(true);
+            Check(hosts.Single().Disposed && hosts[0].Active.Count == 0, "Bindings remained active while editing.");
+            FocusEvent(false);
+            Check(hosts.Count == 2 && hosts[1].Active.ContainsKey(settings.RegionCaptureHotkey), "Blur did not restore capture.");
+            FocusEvent(true);
+            CloseFixture(window);
+            Check(hosts.Count == 3 && hosts[2].Active.ContainsKey(settings.RegionCaptureHotkey), "Close did not restore capture.");
+        }
+        finally
+        {
+            if (System.Windows.Application.Current.Windows.Cast<System.Windows.Window>().Contains(window)) CloseFixture(window);
+            Invoke(app, "ReleaseHotkeys");
+        }
+    }
+
     private static void HotkeyApply()
     {
         var root = TempRoot(); var initial = Settings(root); var app = FakeApp(); Set(app, "_settings", initial);

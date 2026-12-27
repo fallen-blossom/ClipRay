@@ -1003,6 +1003,22 @@ internal static partial class Program
                 new PositionRule(1, new ValueRule("output-directory", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
                 new PositionRule(2, new ValueRule("install-root", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
             invocation => LiveWindowReadabilityAcceptance.Run(invocation.CanonicalArgs), "live-window-readability-20261104"));
+        commands.Add(new CommandDescriptor("--live-calendar-window-readability-acceptance", StringComparison.Ordinal,
+            new ArgumentGrammar(GrammarKind.Positional, new Cardinality(2, 2, new[] { 2 }), new[] {
+                new PositionRule(1, new ValueRule("output-directory", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(2, new ValueRule("install-root", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
+            invocation => LiveWindowReadabilityAcceptance.Run(invocation.CanonicalArgs), "live-calendar-window-readability-20261115"));
+        commands.Add(new CommandDescriptor("--live-heading-window-readability-acceptance", StringComparison.Ordinal,
+            new ArgumentGrammar(GrammarKind.Positional, new Cardinality(2, 2, new[] { 2 }), new[] {
+                new PositionRule(1, new ValueRule("output-directory", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(2, new ValueRule("install-root", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
+            invocation => LiveWindowReadabilityAcceptance.Run(invocation.CanonicalArgs), "live-heading-window-readability-20261115"));
+        commands.Add(new CommandDescriptor("--live-field-image-readability-acceptance", StringComparison.Ordinal,
+            new ArgumentGrammar(GrammarKind.Positional, new Cardinality(3, 3, new[] { 3 }), new[] {
+                new PositionRule(1, new ValueRule("output-directory", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(2, new ValueRule("install-root", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(3, new ValueRule("approved-input-image", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
+            invocation => LiveWindowReadabilityAcceptance.Run(invocation.CanonicalArgs), "live-field-image-readability-20261115"));
         commands.Add(new CommandDescriptor("--source-ink-style-stability-tests", StringComparison.Ordinal,
             new ArgumentGrammar(GrammarKind.Positional, new Cardinality(1, 1, new[] { 1 }), new[] {
                 new PositionRule(1, new ValueRule("output-directory", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
@@ -1045,6 +1061,67 @@ internal static partial class Program
         commands.Add(new CommandDescriptor("--filter", StringComparison.OrdinalIgnoreCase,
             ArgumentGrammar.LegacyFilter(RequirePreparedRegistry(actualCases, "legacy-main-tests-array")),
             invocation => runLegacySelected(invocation.SelectedCases), "legacy-filter-1025"));
+        commands.Add(new CommandDescriptor("--translation-scene-topology-tests", StringComparison.Ordinal,
+            ArgumentGrammar.NoArguments(), _ => { GapTreeTests.Run(); TextSceneTopologyTests.Run(); return 0; }, "translation-scene-topology-20261105"));
+        commands.Add(new CommandDescriptor("--live-committed-render-tests", StringComparison.Ordinal,
+            ArgumentGrammar.NoArguments(), _ => { LiveCommittedRenderSnapshotTests.Run(); return 0; }, "live-committed-render-20261105"));
+        commands.Add(new CommandDescriptor("--translation-compositor-tests", StringComparison.Ordinal,
+            ArgumentGrammar.NoArguments(), _ => { TranslationCompositorTests.Run(); return 0; }, "translation-compositor-20261105"));
+        commands.Add(new CommandDescriptor("--ocr-regional-review-tests", StringComparison.Ordinal,
+            ArgumentGrammar.NoArguments(), _ => { OcrRegionalReviewTests.Run(); return 0; }, "ocr-regional-review-20261105"));
+        commands.Add(new CommandDescriptor("--mixed-target-script-tests", StringComparison.Ordinal,
+            ArgumentGrammar.NoArguments(), _ => { MixedTargetScriptTranslationTests.Run(); return 0; }, "mixed-target-script-20261105"));
+        commands.Add(new CommandDescriptor("--source-style-pixel-read-tests", StringComparison.Ordinal,
+            ArgumentGrammar.NoArguments(), _ => { SourceVisualStylePixelReadTests.Run(); return 0; }, "source-style-pixel-read-20261105"));
+        commands.Add(new CommandDescriptor("--ocr-geometry-region-tests", StringComparison.Ordinal,
+            ArgumentGrammar.NoArguments(), _ => { OcrGeometryRegionTests.Run(); return 0; }, "ocr-geometry-region-20261105"));
+        commands.Add(new CommandDescriptor("--live-text-object-tracker-tests", StringComparison.Ordinal,
+            ArgumentGrammar.NoArguments(), _ => { LiveTextObjectTrackerTests.Run(); return 0; }, "live-text-object-tracker-20261105"));
+        commands.Add(new CommandDescriptor("--live-scroll-projection-tests", StringComparison.Ordinal,
+            ArgumentGrammar.NoArguments(), _ => { LiveScrollProjectionTests.Run(); return 0; }, "live-scroll-projection-20261105"));
+        commands.Add(new CommandDescriptor("--native-live-layout-stability-acceptance", StringComparison.Ordinal,
+            new ArgumentGrammar(GrammarKind.Positional, new Cardinality(2, 2, new[] { 2 }), new[] {
+                new PositionRule(1, new ValueRule("output-directory", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(2, new ValueRule("install-root", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
+            invocation => NativeLiveLayoutStabilityAcceptance.Run(invocation.CanonicalArgs), "native-live-layout-stability-20261105"));
+        commands.Add(new CommandDescriptor("--translation-image-layout-probe", StringComparison.Ordinal,
+            new ArgumentGrammar(GrammarKind.Positional, new Cardinality(3, 3, new[] { 3 }), new[] {
+                new PositionRule(1, new ValueRule("output-directory", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(2, new ValueRule("install-root", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(3, new ValueRule("input-image", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
+            invocation => TranslationImageLayoutProbe.Run(invocation.CanonicalArgs), "translation-image-layout-probe-20261105"));
+        commands.Add(new CommandDescriptor("--saved-page-layout-profile", StringComparison.Ordinal,
+            new ArgumentGrammar(GrammarKind.Positional, new Cardinality(2, 2, new[] { 2 }), new[] {
+                new PositionRule(1, new ValueRule("saved-report", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(2, new ValueRule("output-directory", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
+            invocation => SavedPageLayoutProfileProbe.Run(invocation.CanonicalArgs), "saved-page-layout-profile-20261115"));
+        commands.Add(new CommandDescriptor("--translation-performance-probe", StringComparison.Ordinal,
+            new ArgumentGrammar(GrammarKind.Positional, new Cardinality(3, 3, new[] { 3 }), new[] {
+                new PositionRule(1, new ValueRule("output-directory", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(2, new ValueRule("install-root", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(3, new ValueRule("input-image", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
+            invocation => TranslationPerformanceProbe.Run(invocation.CanonicalArgs), "translation-performance-20261116"));
+        commands.Add(new CommandDescriptor("--ocr-line-recognizer-evidence", StringComparison.Ordinal,
+            ArgumentGrammar.NoArguments(), _ => OcrLineRecognizerEvidence.Run(), "ocr-line-recognizer-evidence-20261212"));
+        commands.Add(new CommandDescriptor("--ocr-pixel-cache-tests", StringComparison.Ordinal,
+            ArgumentGrammar.NoArguments(), _ => { OcrPixelAndCacheTests.Run(); return 0; }, "ocr-pixel-cache-20261116"));
+        commands.Add(new CommandDescriptor("--ocr-native-line-evidence", StringComparison.Ordinal,
+            new ArgumentGrammar(GrammarKind.Positional, new Cardinality(3, 3, new[] { 3 }), new[] {
+                new PositionRule(1, new ValueRule("input-image", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(2, new ValueRule("fresh-report", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(3, new ValueRule("text-fragments", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
+            invocation => OcrNativeLineEvidenceProbe.Run(invocation.CanonicalArgs), "ocr-native-line-evidence-20261115"));
+        commands.Add(new CommandDescriptor("--ocr-native-repair-replay", StringComparison.Ordinal,
+            new ArgumentGrammar(GrammarKind.Positional, new Cardinality(3, 3, new[] { 3 }), new[] {
+                new PositionRule(1, new ValueRule("native-evidence", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(2, new ValueRule("input-image", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(3, new ValueRule("fresh-report", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
+            invocation => OcrNativeLineEvidenceProbe.Replay(invocation.CanonicalArgs), "ocr-native-repair-replay-20261115"));
+        commands.Add(new CommandDescriptor("--paragraph-layout-acceptance", StringComparison.Ordinal,
+            new ArgumentGrammar(GrammarKind.Positional, new Cardinality(2, 2, new[] { 2 }), new[] {
+                new PositionRule(1, new ValueRule("output-directory", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")),
+                new PositionRule(2, new ValueRule("input-image-report", ValueKind.NonEmptyString, null, StringComparison.Ordinal, null, null, "")) }, Repeated: null),
+            invocation => ParagraphLayoutAcceptance.Run(invocation.CanonicalArgs), "paragraph-layout-20261106"));
         if (additionalCommands is not null) commands.AddRange(additionalCommands);
         StrictCli.ValidateCatalog(commands);
         return commands;

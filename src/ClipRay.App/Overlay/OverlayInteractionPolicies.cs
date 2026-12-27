@@ -130,9 +130,9 @@ public static class SnapProposalUpdatePolicy
         // UIA 细化结果通常是窗口内部的小控件。鼠标仍在该控件内时保留它，
         // 避免每次 MouseMove 都先回退到整窗、随后又跳回控件而产生抖动。
         return pointer.X < currentSelection.Left
-            || pointer.X > currentSelection.Right
+            || pointer.X >= currentSelection.Right
             || pointer.Y < currentSelection.Top
-            || pointer.Y > currentSelection.Bottom;
+            || pointer.Y >= currentSelection.Bottom;
     }
 }
 

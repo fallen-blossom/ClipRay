@@ -10,6 +10,7 @@ internal enum TranslationFailureKind
     InvalidItem,
     PlaceholderMismatch,
     UnchangedNaturalLanguage,
+    TransientNetwork,
     Transport,
 }
 internal sealed record TranslationBatchAttempt(
@@ -48,6 +49,38 @@ internal static class TranslationBatchCoordinator
         ArgumentNullException.ThrowIfNull(attempt);
         var budget = new AttemptBudget();
         return TranslateRangeAsync(blocks, attempt, depth: 0, budget, cancellationToken, completed);
+    }
+
+    // Count the remaining unique blocks, not repeated labels or items already
+    // preserved locally. Two ranges only help if each owns meaningful work.
+    internal static bool ShouldSplitScreen(TranslationBlock[] blocks)
+    {
+        if (blocks.Length < 20 || blocks.Any(block => block.Request.Scene != "screen_capture"
+            || block.Request.Model != DeepSeekModels.Flash)) return false;
+        if (blocks.Length >= 40) return true;
+        long left = 0, right = 0;
+        for (var i = 0; i < blocks.Length; i++)
+        {
+            if (i < blocks.Length / 2) left += blocks[i].Request.OcrText.Length;
+            else right += blocks[i].Request.OcrText.Length;
+        }
+        return left >= 300 && right >= 300 && left + right >= 900;
+    }
+
+    // Very dense screens otherwise depend on a single long JSON response.
+    // Use two contiguous ranges (no duplicated context) under the same deadline.
+    // Spend the root split up front: each side owns three structural attempts.
+    internal static async Task<IReadOnlyList<TranslationResult>> TranslateDenseScreenAsync(
+        TranslationBlock[] blocks,
+        Func<IReadOnlyList<TranslationBlock>, CancellationToken, Task<TranslationBatchAttempt>> attempt,
+        CancellationToken token,
+        Action<TranslationBlock, TranslationResult> completed)
+    {
+        var middle = blocks.Length / 2;
+        var left = TranslateRangeAsync(blocks[..middle], attempt, 1, new AttemptBudget(MaximumAttempts / 2), token, completed);
+        var right = TranslateRangeAsync(blocks[middle..], attempt, 1, new AttemptBudget(MaximumAttempts / 2), token, completed);
+        var parts = await Task.WhenAll(left, right).ConfigureAwait(false);
+        return parts[0].Concat(parts[1]).ToArray();
     }
 
     private static async Task<IReadOnlyList<TranslationResult>> TranslateRangeAsync(
@@ -94,14 +127,14 @@ internal static class TranslationBatchCoordinator
             .Select(_ => new TranslationResult(false, string.Empty, status))
             .ToArray();
 
-    private sealed class AttemptBudget
+    private sealed class AttemptBudget(int limit = MaximumAttempts)
     {
         private int _attempts;
         private TranslationFailureKind _lastFailureKind;
 
         public bool TryTake()
         {
-            if (_attempts >= MaximumAttempts) return false;
+            if (_attempts >= limit) return false;
             _attempts++;
             return true;
         }

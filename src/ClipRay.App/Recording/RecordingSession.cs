@@ -232,7 +232,7 @@ public sealed class RecordingTimeline
         {
             var epoch = _epochQpc ?? throw new InvalidOperationException("Capture has not begun.");
             if (qpc < epoch) throw new InvalidOperationException("A sample predates the recording epoch.");
-            var timestamp = checked((long)((decimal)(qpc - epoch) * 10_000_000m / _qpcFrequency));
+            var timestamp = ToTimeSpanTicks(qpc - epoch);
             if (_lastTimestamp.TryGetValue(stream, out var previous) && timestamp <= previous)
             {
                 throw new InvalidOperationException($"Non-monotonic {stream} timestamp.");
@@ -242,6 +242,25 @@ public sealed class RecordingTimeline
             return timestamp;
         }
     }
+
+    internal long? GetVideoPresentationTimestamp(TimeSpan systemRelativeTime)
+    {
+        lock (_sync)
+        {
+            var epoch = _epochQpc ?? throw new InvalidOperationException("Capture has not begun.");
+            // WGC returns the compositor's QPC in TimeSpan ticks. A frame already presented
+            // when capture began can provide the opening image, with no negative media time.
+            var timestamp = Math.Max(0, systemRelativeTime.Ticks - ToTimeSpanTicks(epoch));
+            if (_lastTimestamp.TryGetValue(RecordingStream.Video, out var previous) && timestamp <= previous)
+                return null;
+
+            _lastTimestamp[RecordingStream.Video] = timestamp;
+            return timestamp;
+        }
+    }
+
+    private long ToTimeSpanTicks(long qpc) =>
+        checked((long)((decimal)qpc * TimeSpan.TicksPerSecond / _qpcFrequency));
 }
 
 public sealed record RecordingOutputPaths(string PartialPath, string FinalPath)

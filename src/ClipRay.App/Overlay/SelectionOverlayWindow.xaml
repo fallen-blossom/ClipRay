@@ -36,6 +36,8 @@
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="#344159" /></Trigger>
                             <Trigger Property="IsPressed" Value="True"><Setter TargetName="Surface" Property="Background" Value="#405B78" /></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="Background" Value="#344159" /></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45" /></Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -129,6 +131,7 @@
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="#303B50" /><Setter TargetName="Surface" Property="BorderBrush" Value="#52627D" /></Trigger>
                             <Trigger Property="IsPressed" Value="True"><Setter TargetName="Surface" Property="Background" Value="#3B4962" /></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="#80C7FF" /></Trigger>
                             <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45" /></Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -154,6 +157,10 @@
             <Border x:Name="DimBottom" Background="#99000000" IsHitTestVisible="False" />
 
             <Border x:Name="SelectionBorder" BorderBrush="#2EA6FF" BorderThickness="2" Background="Transparent" Visibility="Collapsed" />
+            <Border x:Name="SnapHint" Background="#F0181D27" BorderBrush="#5A667A" BorderThickness="1"
+                    CornerRadius="6" Padding="9,5" IsHitTestVisible="False" Visibility="Collapsed">
+                <TextBlock x:Name="SnapHintText" Foreground="#F4F7FF" FontSize="12" TextTrimming="CharacterEllipsis" />
+            </Border>
             <Ellipse x:Name="MosaicBrushCursor" Stroke="#F5F8FF" StrokeThickness="1.5" Fill="#18FFFFFF"
                      IsHitTestVisible="False" Visibility="Collapsed" />
 
@@ -217,6 +224,11 @@
                         <Viewbox Width="23" Height="23"><Path x:Name="TranslateGlyph" Stroke="#EDF1FA" StrokeThickness="2"
                             StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
                             Data="M5,8 L11,14 M4,14 L10,8 L12,5 M2,5 H14 M7,2 H8 M22,22 L17,12 L12,22 M14,18 H20" /></Viewbox>
+                    </Button>
+                    <Button x:Name="TranslationRouteButton" Style="{StaticResource ToolButton}" Width="23" Margin="0,0,4,0"
+                            Click="OnTranslationRouteButtonClick">
+                        <Path Stroke="#A9BDD3" StrokeThickness="1.6" StrokeStartLineCap="Round"
+                              StrokeEndLineCap="Round" StrokeLineJoin="Round" Data="M0,0 L4,4 L8,0" />
                     </Button>
                     <Button Style="{StaticResource ToolButton}" Width="78" ToolTip="实时翻译当前选区（页面不会冻结）" AutomationProperties.Name="实时翻译当前选区"
                             Command="{x:Static local:OverlayTool.LiveTranslate}">
@@ -308,17 +320,23 @@
                 </StackPanel>
             </Border>
 
-            <StackPanel x:Name="ToolFeedbackPanel" Orientation="Horizontal">
+            <WrapPanel x:Name="ToolFeedbackPanel" Orientation="Horizontal">
                 <Border x:Name="ToolStatus" Padding="12,7" Background="#F0181D27" BorderBrush="#465166"
                         BorderThickness="1" CornerRadius="8" Visibility="Collapsed">
-                    <TextBlock x:Name="ToolStatusText" MaxWidth="520" TextTrimming="CharacterEllipsis"
-                               Foreground="#F4F7F8" FontFamily="{StaticResource AppFont}" />
+                    <TextBlock x:Name="ToolStatusText" MaxWidth="520" TextWrapping="Wrap"
+                               AutomationProperties.LiveSetting="Polite" Foreground="#F4F7F8" FontFamily="{StaticResource AppFont}" />
                 </Border>
                 <Button x:Name="TranslationToggle" Style="{StaticResource MiniButton}" Margin="6,0,0,0"
                         Padding="12,5" Content="显示原文" Visibility="Collapsed" Click="OnTranslationToggle" />
                 <Button x:Name="TranslationReadingButton" Style="{StaticResource MiniButton}" Margin="6,0,0,0"
                         Padding="12,5" Content="阅读未原位显示的译文" Visibility="Collapsed" Click="OnReadTranslation" />
-            </StackPanel>
+                <Button x:Name="TranslationCancelButton" Style="{StaticResource MiniButton}" Margin="6,0,0,0"
+                        Visibility="Collapsed" Click="OnCancelTranslation" />
+                <Button x:Name="TranslationRetryButton" Style="{StaticResource MiniButton}" Margin="6,0,0,0"
+                        Visibility="Collapsed" Click="OnRetryTranslation" />
+                <Button x:Name="TranslationLocalFallbackButton" Style="{StaticResource MiniButton}" Margin="6,0,0,0"
+                        Visibility="Collapsed" Click="OnRetryTranslationLocally" />
+            </WrapPanel>
         </Canvas>
 
         <Border x:Name="TextExtractionPanel" MinWidth="300" MinHeight="168"

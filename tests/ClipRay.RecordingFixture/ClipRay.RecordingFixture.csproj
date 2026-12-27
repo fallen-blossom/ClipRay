@@ -9,4 +9,5 @@
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
   </PropertyGroup>
+  <Import Project="../FixtureAssets.targets" />
 </Project>

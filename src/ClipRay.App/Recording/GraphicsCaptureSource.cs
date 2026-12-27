@@ -43,6 +43,8 @@ public interface IGraphicsCaptureSource : IAsyncDisposable
 
 public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
 {
+    private const int FramePoolBufferCount = 2;
+    private const uint MonitorDefaultToNull = 0;
     private readonly Rectangle _sourceBounds;
     private readonly Rectangle _crop;
     private readonly RecordingTimeline _timeline;
@@ -50,7 +52,6 @@ public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
     private readonly bool _includeCursor;
     private readonly bool _enforceSourceSize;
     private readonly Action<Exception>? _onFault;
-    private Func<VideoRecordingSample, ValueTask>? _onSample;
     private ID3D11Device? _nativeDevice;
     private ID3D11DeviceContext? _context;
     private ID3D11Texture2D? _staging;
@@ -120,7 +121,7 @@ public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
         _includeCursor = includeCursor;
         options ??= new();
         options.Validate();
-        _pacer = new(options.FramesPerSecond, Stopwatch.Frequency);
+        _pacer = new(options.FramesPerSecond, TimeSpan.TicksPerSecond);
         _sampleDuration = options.SampleDuration100Nanoseconds;
         _enforceSourceSize = enforceSourceSize;
         _onFault = onFault;
@@ -171,7 +172,7 @@ public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
         _framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
             _winrtDevice,
             DirectXPixelFormat.B8G8R8A8UIntNormalized,
-            2,
+            FramePoolBufferCount,
             _item.Size);
         _framePool.FrameArrived += OnFrameArrived;
         _captureSession = _framePool.CreateCaptureSession(_item);
@@ -194,7 +195,6 @@ public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (_stopped != 0) throw new OperationCanceledException();
-            _onSample = onSample;
             _videoPump = new RecordingVideoPump(onSample, _faults);
             _captureSession!.StartCapture();
         }
@@ -207,12 +207,12 @@ public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
         lock (_lifetime) return _stopTask ??= Task.Run(async () =>
         {
             var errors = _releaseErrors;
-            if (_framePool is not null) _framePool.FrameArrived -= OnFrameArrived;
-            while (Volatile.Read(ref _frameBusy) != 0) await Task.Delay(1).ConfigureAwait(false);
             void Release(Action action) { try { action(); } catch(Exception error) { errors.Add(error); } }
+            Release(() => { if (_framePool is not null) _framePool.FrameArrived -= OnFrameArrived; });
+            while (Volatile.Read(ref _frameBusy) != 0) await Task.Delay(1).ConfigureAwait(false);
             Release(() => _captureSession?.Dispose()); _captureSession = null;
             Release(() => _framePool?.Dispose()); _framePool = null;
-            if (_item is not null) _item.Closed -= OnItemClosed;
+            Release(() => { if (_item is not null) _item.Closed -= OnItemClosed; });
             try { if (_videoPump is not null) await _videoPump.CompleteAsync().ConfigureAwait(false); }
             catch(Exception error) { _faults.TrySet("video-drain",error); }
             if (errors.Count > 0) throw new AggregateException(errors);
@@ -226,7 +226,7 @@ public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
         void Release(Action action) { try { action(); } catch(Exception error) { errors.Add(error); } }
         _item = null;
         Release(() => _staging?.Dispose()); _staging = null;
-        Release(() => { if (_winrtDevice is not null && Marshal.IsComObject(_winrtDevice)) Marshal.FinalReleaseComObject(_winrtDevice); }); _winrtDevice = null;
+        Release(() => _winrtDevice?.Dispose()); _winrtDevice = null;
         Release(() => _context?.Dispose()); _context = null;
         Release(() => _nativeDevice?.Dispose()); _nativeDevice = null;
         if (errors.Count > 0) throw new AggregateException(errors);
@@ -274,14 +274,18 @@ public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
         try
         {
             if (Volatile.Read(ref _stopped) != 0) return;
-            using var frame = sender.TryGetNextFrame();
-            var qpc = Stopwatch.GetTimestamp();
+            using var frame = TakeNewestFrame(sender);
             if (frame is null) return;
-            if (!_pacer.ShouldCapture(qpc)) { Interlocked.Increment(ref _pacingSkips); return; }
             if (_enforceSourceSize &&
                 (frame.ContentSize.Width != _sourceBounds.Width || frame.ContentSize.Height != _sourceBounds.Height))
             {
                 ReportFault(new InvalidOperationException("graphics-capture-geometry-changed"));
+                return;
+            }
+            var timestamp = _timeline.GetVideoPresentationTimestamp(frame.SystemRelativeTime);
+            if (timestamp is null || !_pacer.ShouldCapture(timestamp.Value))
+            {
+                Interlocked.Increment(ref _pacingSkips);
                 return;
             }
             var access = WinRT.CastExtensions.As<IDirect3DDxgiInterfaceAccess>(frame.Surface);
@@ -298,8 +302,7 @@ public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
                 {
                     _context!.CopySubresourceRegion(cropped, 0, 0, 0, 0, texture, 0,
                         new Box(_crop.Left, _crop.Top, 0, _crop.Right, _crop.Bottom, 1));
-                    var gpuTimestamp = _timeline.GetTimestamp100Nanoseconds(RecordingStream.Video, qpc);
-                    gpuSample = new([], _crop.Width, _crop.Height, gpuTimestamp, _sampleDuration) { GpuTexture = cropped };
+                    gpuSample = new([], _crop.Width, _crop.Height, timestamp.Value, _sampleDuration) { GpuTexture = cropped };
                     if (!_videoPump!.TryPost(gpuSample) && Volatile.Read(ref _stopped) == 0)
                         ReportFault(new InvalidOperationException("capture-video-admission-closed"));
                     transferred = true;
@@ -345,8 +348,7 @@ public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
             Interlocked.Add(ref _copyTicks, Stopwatch.GetTimestamp() - copyStart);
             Interlocked.Increment(ref _captured);
 
-            var timestamp = _timeline.GetTimestamp100Nanoseconds(RecordingStream.Video, qpc);
-            var sample = new VideoRecordingSample(pixels, _crop.Width, _crop.Height, timestamp, _sampleDuration);
+            var sample = new VideoRecordingSample(pixels, _crop.Width, _crop.Height, timestamp.Value, _sampleDuration);
             if (leased is not null) { var owned = leased; sample.Own(() => _buffers!.Return(owned)); leased = null; }
             if (!_videoPump!.TryPost(sample) && Volatile.Read(ref _stopped) == 0)
                 ReportFault(new InvalidOperationException("capture-video-admission-closed"));
@@ -359,6 +361,31 @@ public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
         {
             if (leased is not null) _buffers!.Return(leased);
             Volatile.Write(ref _frameBusy, 0);
+        }
+    }
+
+    private static Direct3D11CaptureFrame? TakeNewestFrame(Direct3D11CaptureFramePool pool)
+    {
+        var frame = pool.TryGetNextFrame();
+        if (frame is null) return null;
+        try
+        {
+            // A callback can arrive after both pool slots filled. Release the older frame
+            // before copying pixels, and bound the work if the producer is still active.
+            for (var slot = 1; slot < FramePoolBufferCount; slot++)
+            {
+                var next = pool.TryGetNextFrame();
+                if (next is null) break;
+                var previous = frame;
+                frame = next;
+                previous.Dispose();
+            }
+            return frame;
+        }
+        catch
+        {
+            frame.Dispose();
+            throw;
         }
     }
 
@@ -375,15 +402,33 @@ public sealed class GraphicsCaptureSource : IGraphicsCaptureSource
     private static IntPtr MonitorFromRectangle(Rectangle rectangle)
     {
         var nativeRectangle = new NativeRectangle(rectangle.Left, rectangle.Top, rectangle.Right, rectangle.Bottom);
-        var monitor = MonitorFromRect(ref nativeRectangle, 2);
-        return monitor != IntPtr.Zero ? monitor : throw new InvalidOperationException("Unable to resolve the recording monitor.");
+        var monitor = MonitorFromRect(ref nativeRectangle, MonitorDefaultToNull);
+        var info = new NativeMonitorInfo { Size = Marshal.SizeOf<NativeMonitorInfo>() };
+        // Encoder or permission startup can outlast a display topology change. A nearby
+        // monitor can have the same dimensions and would otherwise pass the WGC size check.
+        if (monitor == IntPtr.Zero || !GetMonitorInfoW(monitor, ref info) || info.Bounds != nativeRectangle)
+            throw new InvalidOperationException("The selected recording monitor bounds have changed.");
+        return monitor;
     }
 
     [StructLayout(LayoutKind.Sequential)]
     private readonly record struct NativeRectangle(int Left, int Top, int Right, int Bottom);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMonitorInfo
+    {
+        public int Size;
+        public NativeRectangle Bounds;
+        public NativeRectangle WorkingArea;
+        public uint Flags;
+    }
+
     [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromRect(ref NativeRectangle rectangle, uint flags);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfoW(IntPtr monitor, ref NativeMonitorInfo info);
 
     [DllImport("d3d11.dll")]
     private static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);

@@ -1,8 +1,6 @@
-using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
 using ClipRay.App.Translation;
 
 namespace ClipRay.App.Overlay;
@@ -13,83 +11,47 @@ public static class TranslationOverlayElementFactory
     public static FrameworkElement CreatePositioned(
         InPlaceLayoutItem item,
         double pixelScaleX,
-        double pixelScaleY)
+        double pixelScaleY) => CreateLayer([item], pixelScaleX, pixelScaleY);
+
+    public static FrameworkElement CreateLayer(IReadOnlyList<InPlaceLayoutItem> items,
+        double pixelScaleX, double pixelScaleY)
     {
-        ArgumentNullException.ThrowIfNull(item);
+        ArgumentNullException.ThrowIfNull(items);
         if (!double.IsFinite(pixelScaleX) || pixelScaleX <= 0)
             throw new ArgumentOutOfRangeException(nameof(pixelScaleX));
         if (!double.IsFinite(pixelScaleY) || pixelScaleY <= 0)
             throw new ArgumentOutOfRangeException(nameof(pixelScaleY));
 
-        var layout = item.TextLayout ?? TranslationTextLayoutPolicy.CreatePreview(item.Bounds.Height);
-        var text = new TranslatedTextElement(item, layout, pixelScaleX, pixelScaleY);
-        var container = new Grid { ClipToBounds = true };
-        if (item.MaskedPatchPng is { Length: > 0 } maskedBytes)
+        // Keep one immutable plan for both passes. Per-item UI backgrounds used
+        // to paint over text belonging to an earlier item in the same frame.
+        var snapshot = items.ToArray();
+        var left = snapshot.Length == 0 ? 0 : snapshot.Min(item => item.RenderBounds.Left);
+        var top = snapshot.Length == 0 ? 0 : snapshot.Min(item => item.RenderBounds.Top);
+        var right = snapshot.Length == 0 ? 0 : snapshot.Max(item => item.RenderBounds.Right);
+        var bottom = snapshot.Length == 0 ? 0 : snapshot.Max(item => item.RenderBounds.Bottom);
+        var container = new TranslationPlanElement(snapshot, left, top, pixelScaleX, pixelScaleY)
         {
-            container.Children.Add(new System.Windows.Controls.Image
-            {
-                Source = LoadBitmap(maskedBytes),
-                Stretch = Stretch.Fill,
-                IsHitTestVisible = false,
-            });
-        }
-        else
-        {
-            // Preview and legacy callers do not have a pixel mask. Production
-            // region translation always supplies MaskedPatchPng.
-            container.Background = CreateBackground(item);
-        }
-        container.Children.Add(text);
-
-        Canvas.SetLeft(container, item.Bounds.X / pixelScaleX);
-        Canvas.SetTop(container, item.Bounds.Y / pixelScaleY);
-        container.Width = Math.Max(0, Math.Max(1, item.Bounds.Width / pixelScaleX));
-        container.Height = Math.Max(0, Math.Max(1, item.Bounds.Height / pixelScaleY));
+            ClipToBounds = true,
+            IsHitTestVisible = false,
+            Width = Math.Max(0, (right - left) / pixelScaleX),
+            Height = Math.Max(0, (bottom - top) / pixelScaleY),
+        };
+        Canvas.SetLeft(container, left / pixelScaleX);
+        Canvas.SetTop(container, top / pixelScaleY);
         return container;
     }
 
     // Both the interactive overlay and PNG export draw the exact FormattedText
     // measured by the layout policy. TextBlock has different wrapping/baseline
     // behavior and could clip text that had passed the export layout checks.
-    private sealed class TranslatedTextElement(InPlaceLayoutItem item,
-        TranslationTextLayout layout, double scaleX, double scaleY) : FrameworkElement
+    private sealed class TranslationPlanElement(IReadOnlyList<InPlaceLayoutItem> items,
+        double left, double top, double scaleX, double scaleY) : FrameworkElement
     {
         protected override void OnRender(DrawingContext drawing)
         {
-            if (!layout.ShouldRender) return;
             drawing.PushTransform(new ScaleTransform(1 / scaleX, 1 / scaleY));
-            if (Math.Abs(layout.RotationDegrees) > .001)
-                drawing.PushTransform(new RotateTransform(layout.RotationDegrees,
-                    item.Bounds.Width / 2, item.Bounds.Height / 2));
-            drawing.PushClip(new RectangleGeometry(new Rect(0, 0, item.Bounds.Width, item.Bounds.Height)));
-            var color = item.ForegroundColor;
-            var formatted = TranslationTextLayoutPolicy.Format(item.Text, item.Bounds.Width, layout,
-                new SolidColorBrush(System.Windows.Media.Color.FromArgb(color.A, color.R, color.G, color.B)));
-            drawing.DrawText(formatted, new System.Windows.Point(0, 0));
-            drawing.Pop();
-            if (Math.Abs(layout.RotationDegrees) > .001) drawing.Pop();
+            TranslatedSelectionRenderer.DrawPlan(drawing, items, left, top);
             drawing.Pop();
         }
-    }
-
-    private static BitmapSource LoadBitmap(byte[] bytes)
-    {
-        using var stream = new MemoryStream(bytes, writable: false);
-        var image = new BitmapImage();
-        image.BeginInit();
-        image.CacheOption = BitmapCacheOption.OnLoad;
-        image.StreamSource = stream;
-        image.EndInit();
-        image.Freeze();
-        return image;
-    }
-
-    private static System.Windows.Media.Brush CreateBackground(InPlaceLayoutItem item)
-    {
-        if (item.BackgroundPatchPng is { Length: > 0 } bytes)
-            return new ImageBrush(LoadBitmap(bytes)) { Stretch = Stretch.Fill };
-
-        return new SolidColorBrush(System.Windows.Media.Color.FromArgb(
-            item.BackgroundColor.A, item.BackgroundColor.R, item.BackgroundColor.G, item.BackgroundColor.B));
     }
 }

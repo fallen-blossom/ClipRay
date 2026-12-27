@@ -141,6 +141,47 @@ internal static class LiveAnimationTextSafetyTests
         }
         if (published != 1 || calls != 1 || !invalidated || !waiting)
             throw new Exception("Motion across the changed glyph published stale text or skipped invalidation.");
+
+        ReturningOriginalAfterMotionRestoresWithdrawnText();
+    }
+
+    private static void ReturningOriginalAfterMotionRestoresWithdrawnText()
+    {
+        var moving = false;
+        var captures = 0;
+        var waits = 0;
+        var calls = 0;
+        var publications = 0;
+        var cleared = false;
+        using var session = new LiveTranslationSession(new Rectangle(0, 0, 300, 150), _ =>
+        {
+            var image = new Bitmap(300, 150);
+            image.SetPixel(240, 50, moving
+                ? Color.FromArgb(++captures % 200 + 1, 80, 120) : Color.White);
+            return image;
+        }, (_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            var (region, item) = Content("A", "原译文");
+            return Task.FromResult(new LiveTranslationFrame("Machine", "completed", [item])
+                { SourceRegions = [region], ExpectedLayoutCount = 1 });
+        }, TranslationRouteKind.Machine, validateLayoutRegions: true);
+        session.FrameReady += (_, args) =>
+        {
+            session.MarkDisplayApplied(args.Generation);
+            session.MarkDisplayPresented(args.Generation);
+            if (++publications == 1) moving = true;
+            else session.Stop();
+        };
+        session.CaptureDecision += (_, decision) =>
+        {
+            if (decision.Kind == "waiting_for_stability" && ++waits == 2) moving = false;
+        };
+        session.FrameInvalidated += (_, _) => cleared = true;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        session.StartAsync(timeout.Token).GetAwaiter().GetResult();
+        if (!cleared || moving || waits != 2 || calls != 2 || publications != 2)
+            throw new Exception("Motion bypassed stability or the original pixels returned without restoring the withdrawn layout.");
     }
 
     public static void OneChangedGlyphPixelCannotPassViewportCommit()

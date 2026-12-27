@@ -36,6 +36,13 @@ internal static class SelectionProvenanceTests
         var half = SelectionCapturePolicy.ConstrainToSelection([block], new(100, 200, 48, 40), capture).Single();
         Check(half.Text == "first" && half.PrimaryRecognitionWords.Single().Text == "first second",
             "Half selection lost either selected text or original detector text.");
+        var selectedRegions = VisualTextRegionBuilder.Build([half]);
+        var inputs = VisualTranslationRequestFactory.Create(selectedRegions, "简体中文", DeepSeekModels.Flash);
+        var wireText = TranslationBlockContract.SerializePrompt(TranslationBlockContract.Create(inputs));
+        Check(inputs.Length == 1 && inputs[0].OcrText == "first"
+            && !wireText.Contains("second", StringComparison.Ordinal)
+            && selectedRegions.Single().OriginalOcrWords.Single().Text == parent.Text,
+            "An unselected OCR sibling reached provider context or local detector provenance was lost.");
         using var halfMask = TextReplacementMask.Build(source,
             region with { SourceText = half.Text, Lines = [half], Bounds = half.Bounds });
         for (var y = 0; y < source.Height; y++)
@@ -66,6 +73,21 @@ internal static class SelectionProvenanceTests
         for (var y = 8; y < 32; y++)
         for (var x = 52; x < 94; x++)
             Check(overlapMask.Mask.GetPixel(x, y).A == 0, "Parent evidence erased an excluded sibling with overlapping OCR boxes.");
+
+        foreach (var text in new[] { "システム設定", "계정 설정", "Open 设置 Center" })
+        {
+            var pieces = text.Split(' ').SelectMany(span => span.All(char.IsAscii) ? new[] { span }
+                : span.Select(ch => ch.ToString())).ToArray();
+            var tokens = pieces.Select((word, i) => new OcrWord(word, new(i * 16, 5, 16, 20))).ToArray();
+            var native = new OcrWord(text, new(0, 5, tokens.Length * 16, 20))
+                { IsDetectedLine = true, RecognitionWords = tokens };
+            var nativeBlocks = OcrBlockGrouping.GroupWords([native]);
+            var all = SelectionCapturePolicy.ConstrainToSelection(nativeBlocks, capture, capture).Single();
+            Check(all.Text == text, "Full selection inserted artificial spaces into a multilingual label.");
+            var two = SelectionCapturePolicy.ConstrainToSelection(nativeBlocks, new(100, 200, 32, 40), capture).Single();
+            Check(two.Text == (text.StartsWith("Open") ? "Open 设" : text[..2]),
+                "Native spacing pulled an unselected sibling into a cropped label.");
+        }
 
         var action = new VisualTextRegion("mention-action", "Ask @Alice for help",
             [new("Ask @Alice for help", new(0, 0, 240, 24), [])], new(0, 0, 240, 24),

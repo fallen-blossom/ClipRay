@@ -14,6 +14,32 @@ public static class VisualTranslationExecutionPolicy
                 "Visual translation timed out; original text was retained."))
             .ToArray();
 
+    internal static async Task<TranslationBatchOutcome> ExecuteBatchAsync(
+        TranslationRouteKind route,
+        IReadOnlyList<TranslationRequest> requests,
+        Func<TranslationRouteKind, IReadOnlyList<TranslationRequest>, CancellationToken,
+            Task<IReadOnlyList<TranslationResult>>> translatePrimary,
+        IMachineTranslationProvider? machine,
+        CancellationToken cancellationToken)
+    {
+        if (route == TranslationRouteKind.Machine)
+        {
+            var results = await machine!.TranslateManyAsync(requests, cancellationToken).ConfigureAwait(false);
+            return new(results, new TranslationExecutionTrace(route, 0, 0, 0));
+        }
+
+        if (machine is null)
+        {
+            var results = await translatePrimary(route, requests, cancellationToken).ConfigureAwait(false);
+            return new(results, new TranslationExecutionTrace(route, 0, 0, 0));
+        }
+
+        var fallback = await new TranslationFallbackCoordinator(translatePrimary, machine)
+            .TranslateAsync(route, requests, cancellationToken).ConfigureAwait(false);
+        return new(fallback.Results, new TranslationExecutionTrace(
+            route, fallback.AttemptedCount, fallback.RecoveredCount, fallback.FailedCount));
+    }
+
     public static async Task<IReadOnlyList<TranslationResult>> ExecuteCloudAsync(
         IReadOnlyList<TranslationRequest> requests,
         ICredentialVault vault,

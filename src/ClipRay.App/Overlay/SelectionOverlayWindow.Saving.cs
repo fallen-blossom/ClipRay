@@ -19,7 +19,7 @@ public partial class SelectionOverlayWindow
     // owned until delivery completes, independently of later edits or closure.
     private async Task ConfirmSelectionCoreAsync()
     {
-        if (_captureDeliveryPending || _lifetime.IsCancellationRequested) return;
+        if (_captureDeliveryPending || _translationPending || _lifetime.IsCancellationRequested) return;
         if (_mode == InteractionMode.Edit)
         {
             CommitActiveEdit();
@@ -28,6 +28,7 @@ public partial class SelectionOverlayWindow
         }
         CommitTextEditor();
         if (_selection.Width < MinimumSelectionPixels || _selection.Height < MinimumSelectionPixels) return;
+        LockCurrentProposal();
         if (_launchMode == OverlayLaunchMode.Recording) { RequestRecording(); return; }
         var operationId = Guid.NewGuid().ToString("N");
         var stage = "render";
@@ -92,7 +93,7 @@ public partial class SelectionOverlayWindow
             _captureDeliveryPending = false;
             ConfirmToolButton.Content = originalContent;
             ConfirmToolButton.ToolTip = originalTip;
-            ConfirmToolButton.IsEnabled = true;
+            ConfirmToolButton.IsEnabled = !_translationPending;
             AutomationProperties.SetName(ConfirmToolButton, originalName);
         }
     }

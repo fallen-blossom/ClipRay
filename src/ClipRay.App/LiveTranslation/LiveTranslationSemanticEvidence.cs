@@ -84,6 +84,26 @@ internal sealed class LiveTranslationSemanticEvidence
         return moved >= 2;
     }
 
+    // A local hash can stay exact when a word extends beyond its previous
+    // OCR bounds. Only a different reading at that position contradicts it.
+    // Missing detections and extra video subtitles are not replacements.
+    internal bool Contradicts(InPlaceLayoutItem item) => item.SourceRegion is { } region
+        ? Contradicts(region) : Contradicts(item.SourceBlock.Text, item.SourceBlock.Bounds);
+
+    internal bool Contradicts(VisualTextRegion region) => Contradicts(region.SourceText, region.Bounds);
+
+    private bool Contradicts(string text, PixelRect bounds)
+    {
+        var replacement = false;
+        foreach (var candidate in _regions)
+        {
+            if (!SamePlace(bounds, candidate.Bounds)) continue;
+            if (TextEquals(text, candidate.SourceText)) return false;
+            replacement = true;
+        }
+        return replacement;
+    }
+
     public bool Matches(InPlaceLayoutItem item)
     {
         var source = item.SourceRegion;

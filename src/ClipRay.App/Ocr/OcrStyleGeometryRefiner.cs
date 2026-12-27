@@ -9,10 +9,57 @@ namespace ClipRay.App.Ocr;
 // may change primary recognition text; every other character must agree exactly.
 public static class OcrStyleGeometryRefiner
 {
+    internal const double MinimumInkContrast = 64;
+    internal const double MaterialInkColorDistance = 72;
     public static bool NeedsRefinement(Bitmap source, IReadOnlyList<OcrTextBlock> blocks) =>
-        blocks.Any(block => block.Words.Count <= 1
-            && (HasMaterialInkColors(source, block.Bounds)
-                || HasEnoughLatinText(block.Text) && HasMaterialInkHeightVariation(source, block.Bounds)));
+        blocks.Any(block => NeedsRefinement(source, block));
+
+    private static bool NeedsRefinement(Bitmap source, OcrTextBlock block) => block.Words.Count <= 1
+        && (HasMaterialInkColors(source, block.Bounds)
+            || HasEnoughLatinText(block.Text) && HasMaterialInkHeightVariation(source, block.Bounds));
+
+    internal static async Task<IReadOnlyList<OcrTextBlock>> RefineSelectedAsync(Bitmap source,
+        IReadOnlyList<OcrTextBlock> primary,
+        Func<Bitmap, CancellationToken, Task<IReadOnlyList<OcrWord>>> recognizeGeometry,
+        CancellationToken token, bool packSparse = false)
+    {
+        if (!NeedsRefinement(source, primary)) return primary;
+        // Refine historically considers every unresolved single-word block once any block
+        // requests geometry, including uniform words whose missing spaces Windows can repair.
+        // Keep that scope rather than saving time by silently dropping those opportunities.
+        var selected = primary.Where(block => block.Words.Count <= 1).ToArray();
+        token.ThrowIfCancellationRequested();
+        // Keep one Windows call. Use the shared context on small or dense images
+        // and pack complete lines only for large, sparse screenshot selections.
+        var regions = selected.Select(block =>
+        {
+            var padding = Math.Max(12, Math.Ceiling(block.Bounds.Height));
+            return Rectangle.FromLTRB((int)Math.Max(0, Math.Floor(block.Bounds.Left) - padding),
+                (int)Math.Max(0, Math.Floor(block.Bounds.Top) - padding),
+                (int)Math.Min(source.Width, Math.Ceiling(block.Bounds.Right) + padding),
+                (int)Math.Min(source.Height, Math.Ceiling(block.Bounds.Bottom) + padding));
+        }).ToArray();
+        var bounds = regions.Aggregate(Rectangle.Union);
+        if (bounds.Width <= 0 || bounds.Height <= 0) return primary;
+        if (packSparse)
+        {
+            var packed = await OcrGeometryTiles.TryRefineAsync(source, primary, bounds,
+                recognizeGeometry, token).ConfigureAwait(false);
+            if (packed is not null) return packed;
+        }
+        using var crop = source.Clone(bounds, source.PixelFormat);
+        var geometry = await recognizeGeometry(crop, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        return Refine(primary, geometry.Select(word => Restore(word, bounds.X, bounds.Y)).ToArray());
+    }
+
+    internal static OcrWord Restore(OcrWord word, int dx, int dy) => word with
+    {
+        Bounds = new(word.Bounds.X + dx, word.Bounds.Y + dy, word.Bounds.Width, word.Bounds.Height),
+        RecognitionWords = word.RecognitionWords.Select(child => Restore(child, dx, dy)).ToArray(),
+        NativeWhitespaceRepair = word.NativeWhitespaceRepair is { } repair ? repair with {
+            Words = Array.AsReadOnly(repair.Words.Select(child => Restore(child, dx, dy)).ToArray()) } : null,
+    };
 
     public static IReadOnlyList<OcrTextBlock> Refine(IReadOnlyList<OcrTextBlock> primary, IReadOnlyList<OcrWord> geometryWords)
     {
@@ -58,6 +105,7 @@ public static class OcrStyleGeometryRefiner
                 if (start > 0 && !char.IsWhiteSpace(block.Text[start - 1])
                     && !protectedRanges.Any(range => start > range.Start && start < range.Start + range.Length)
                     && char.IsAsciiLetterOrDigit(block.Text[start - 1]) && char.IsAsciiLetterOrDigit(block.Text[start])
+                    && !IsLetterFragment(accepted, index)
                     && current.Bounds.Left - previous.Bounds.Right >= Math.Max(1, Math.Min(previous.Bounds.Height, current.Bounds.Height) * .06))
                     insertions.Add(start);
             }
@@ -78,6 +126,23 @@ public static class OcrStyleGeometryRefiner
         return result;
     }
 
+    // Windows may return a lone letter inside an otherwise intact word
+    // (e.g. "N" + "ew"). Do not invent a separator at that narrow tracking
+    // gap when the same row demonstrates much wider word spacing.
+    private static bool IsLetterFragment(IReadOnlyList<OcrWord> words, int index)
+    {
+        var before = words[index - 1];
+        var after = words[index];
+        if (words.Count < 3 || before.Text.Length != 1 && after.Text.Length != 1
+            || before.Text is "I" or "A" or "a" || after.Text is "I" or "A" or "a"
+            || !char.IsAsciiLetter(before.Text[^1]) || !char.IsAsciiLetter(after.Text[0])) return false;
+        var gap = after.Bounds.Left - before.Bounds.Right;
+        if (gap > Math.Max(before.Bounds.Height, after.Bounds.Height) * .20) return false;
+        var neighboringGap = Math.Max(index >= 2 ? before.Bounds.Left - words[index - 2].Bounds.Right : 0,
+            index + 1 < words.Count ? words[index + 1].Bounds.Left - after.Bounds.Right : 0);
+        return neighboringGap >= gap * 3;
+    }
+
     public static bool HasMaterialInkColors(Bitmap source, PixelRect bounds)
     {
         var left = Math.Clamp((int)Math.Floor(bounds.Left), 0, source.Width);
@@ -85,18 +150,20 @@ public static class OcrStyleGeometryRefiner
         var right = Math.Clamp((int)Math.Ceiling(bounds.Right), left, source.Width);
         var bottom = Math.Clamp((int)Math.Ceiling(bounds.Bottom), top, source.Height);
         if (right <= left || bottom <= top) return false;
+        var pixels = BitmapPixelRegion.ReadArgb(source, Rectangle.FromLTRB(left, top, right, bottom));
+        Color Pixel(int x, int y) => Color.FromArgb(pixels[(y - top) * (right - left) + x - left]);
         var border = new List<Color>();
-        for (var x = left; x < right; x++) { border.Add(source.GetPixel(x, top)); border.Add(source.GetPixel(x, bottom - 1)); }
-        for (var y = top; y < bottom; y++) { border.Add(source.GetPixel(left, y)); border.Add(source.GetPixel(right - 1, y)); }
+        for (var x = left; x < right; x++) { border.Add(Pixel(x, top)); border.Add(Pixel(x, bottom - 1)); }
+        for (var y = top; y < bottom; y++) { border.Add(Pixel(left, y)); border.Add(Pixel(right - 1, y)); }
         var backing = Color.FromArgb(Median(border.Select(static color => color.R)), Median(border.Select(static color => color.G)), Median(border.Select(static color => color.B)));
         var ink = new List<Color>();
         for (var y = top; y < bottom; y++)
         for (var x = left; x < right; x++)
         {
-            var pixel = source.GetPixel(x, y);
-            if (Distance(pixel, backing) >= 64) ink.Add(pixel);
+            var pixel = Pixel(x, y);
+            if (Distance(pixel, backing) >= MinimumInkContrast) ink.Add(pixel);
         }
-        if (ink.Count < 16) return false;
+        if (ink.Count < 16 || SubpixelInk.TryMeasure(ink, static color => color, backing, out _, out _)) return false;
         var clusters = new List<List<Color>>();
         foreach (var pixel in ink)
         {
@@ -105,7 +172,7 @@ public static class OcrStyleGeometryRefiner
         }
         var substantial = clusters.Where(group => group.Count >= Math.Max(6, ink.Count * .025)).ToArray();
         return substantial.Any(first => substantial.Any(second => !ReferenceEquals(first, second)
-            && Distance(first[0], second[0]) >= 72));
+            && Distance(first[0], second[0]) >= MaterialInkColorDistance));
     }
 
     public static bool HasMaterialInkHeightVariation(Bitmap source, PixelRect bounds)
@@ -117,9 +184,11 @@ public static class OcrStyleGeometryRefiner
         var right = Math.Clamp((int)Math.Ceiling(bounds.Right), left, source.Width);
         var bottom = Math.Clamp((int)Math.Ceiling(bounds.Bottom), top, source.Height);
         if (right <= left || bottom <= top) return false;
+        var pixels = BitmapPixelRegion.ReadArgb(source, Rectangle.FromLTRB(left, top, right, bottom));
+        Color Pixel(int x, int y) => Color.FromArgb(pixels[(y - top) * (right - left) + x - left]);
         var border = new List<Color>();
-        for (var x = left; x < right; x++) { border.Add(source.GetPixel(x, top)); border.Add(source.GetPixel(x, bottom - 1)); }
-        for (var y = top; y < bottom; y++) { border.Add(source.GetPixel(left, y)); border.Add(source.GetPixel(right - 1, y)); }
+        for (var x = left; x < right; x++) { border.Add(Pixel(x, top)); border.Add(Pixel(x, bottom - 1)); }
+        for (var y = top; y < bottom; y++) { border.Add(Pixel(left, y)); border.Add(Pixel(right - 1, y)); }
         var backing = Color.FromArgb(Median(border.Select(static color => color.R)), Median(border.Select(static color => color.G)), Median(border.Select(static color => color.B)));
         var heights = new List<int>();
         var islandTop = bottom; var islandBottom = top - 1; var islandWidth = 0;
@@ -134,7 +203,7 @@ public static class OcrStyleGeometryRefiner
         {
             var columnTop = bottom; var columnBottom = top - 1;
             for (var y = top; y < bottom; y++)
-                if (Distance(source.GetPixel(x, y), backing) >= 64)
+                if (Distance(Pixel(x, y), backing) >= 64)
                 { columnTop = Math.Min(columnTop, y); columnBottom = y; }
             if (columnBottom < columnTop) { FinishIsland(); continue; }
             islandTop = Math.Min(islandTop, columnTop); islandBottom = Math.Max(islandBottom, columnBottom); islandWidth++;

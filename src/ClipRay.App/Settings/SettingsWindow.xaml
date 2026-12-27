@@ -169,7 +169,7 @@ settings:SettingsText.English="Screenshots and scrolling captures copy images; r
                     <StackPanel>
                         <TextBlock Style="{StaticResource SectionTitle}" settings:SettingsText.Chinese="快捷键" settings:SettingsText.English="Shortcuts" />
                         <TextBlock settings:SettingsText.Chinese="点击输入框后直接按组合键。主快捷键按 Backspace 恢复默认；备用快捷键按 Backspace 或 Delete 清空。部分全屏游戏会占用单键，建议使用组合键。" settings:SettingsText.English="Select a field and press a key combination. Backspace resets a primary shortcut; Backspace or Delete clears an alternate shortcut. Use combinations when full-screen games intercept single keys." Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,-8,0,10" TextWrapping="Wrap" />
-                        <TextBlock settings:SettingsText.Chinese="区域截图默认吸附外层窗口；按住 Ctrl 可临时吸附窗口内控件。" settings:SettingsText.English="Region capture snaps to windows by default. Hold Ctrl to snap to controls inside a window." Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,-4,0,10" TextWrapping="Wrap" />
+                        <TextBlock settings:SettingsText.Chinese="区域截图默认吸附外层窗口；按住 Ctrl 可临时吸附窗口内控件。滚轮切换层级，单击锁定。" settings:SettingsText.English="Region capture snaps to windows by default. Hold Ctrl for controls, scroll to change levels and click to lock." Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,-4,0,10" TextWrapping="Wrap" />
                         <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="210" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                             <Grid.RowDefinitions>
@@ -294,7 +294,7 @@ settings:SettingsText.English="Screenshots and scrolling captures copy images; r
 <Border x:Name="CredentialCard" Style="{StaticResource Card}" Visibility="Collapsed">
                     <StackPanel>
                         <TextBlock Style="{StaticResource SectionTitle}" settings:SettingsText.Chinese="API 凭据" settings:SettingsText.English="API credentials" />
-                        <TextBlock x:Name="CredentialDescriptionText" settings:SettingsText.Chinese="API Key 保存在 Windows Credential Manager，不写入设置文件。" settings:SettingsText.English="Your API key stays in Windows Credential Manager, outside the settings file."
+                        <TextBlock x:Name="CredentialDescriptionText" settings:SettingsText.Chinese="API Key 保存在 Windows Credential Manager，不写入设置文件。旧凭据名称仍可使用。" settings:SettingsText.English="Your API key stays in Windows Credential Manager, outside the settings file. Existing legacy credential names are still supported."
                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,-8,0,12" TextWrapping="Wrap" />
                         <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="120" /><ColumnDefinition /></Grid.ColumnDefinitions>
@@ -334,10 +334,12 @@ settings:SettingsText.English="Screenshots and scrolling captures copy images; r
                                      LostFocus="CleanupDailyTimeBox_LostFocus" /></StackPanel>
 </Grid>
                         <TextBlock Margin="0,11,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
-                                   settings:SettingsText.Chinese="将超过保留天数且有保存完成证明的 ClipRay 截图、长截图和录屏移入回收站；旧文件、未完成录屏、恢复数据和其他文件保留。回收失败会记录并保留原文件。" settings:SettingsText.English="Moves expired ClipRay screenshots, scrolling captures and recordings with saved completion records to the Recycle Bin. Historical files without records, incomplete recordings, recovery data and other files are kept. Recycling failures are recorded and keep the original file." />
+                                   settings:SettingsText.Chinese="按日期文件夹回收。文件夹内的截图、长截图和录屏都已到期且有完成记录时，连同完成记录整组移入回收站。含未到期、未完成或其他文件的日期文件夹和根目录散落文件会保留。" settings:SettingsText.English="Recycles entire dated folders when all media have expired and have saved completion records. Folders containing recent, incomplete, or unrelated files are kept, along with loose files in the output roots." />
                         <TextBlock Margin="0,9,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}">
                             <Run settings:SettingsText.Chinese="计划状态：" settings:SettingsText.English="Schedule: " /><Run x:Name="CleanupScheduleStateText" Text="未启用" />
                         </TextBlock>
+                        <Button x:Name="RepairCleanupScheduleButton" Margin="0,8,0,0" HorizontalAlignment="Left" Visibility="Collapsed"
+                                settings:SettingsText.Chinese="修复计划" settings:SettingsText.English="Repair schedule" Click="RepairCleanupSchedule_Click" />
                         <TextBlock Margin="0,5,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextWrapping="Wrap">
                             <Run settings:SettingsText.Chinese="上次执行：" settings:SettingsText.English="Last run: " /><Run x:Name="CleanupLastRunText" Text="从未执行" />
                         </TextBlock>

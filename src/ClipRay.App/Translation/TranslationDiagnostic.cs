@@ -30,6 +30,7 @@ public enum TranslationDiagnosticKind
     NumericInvariantChanged,
     ModelTokenInvariantChanged,
     HotkeyInvariantChanged,
+    SourcePhraseUntranslated,
 }
 
 public enum TranslationDiagnosticStage

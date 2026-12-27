@@ -54,10 +54,16 @@ internal static class MachineExecutionEvidenceTests
         var secondMs = watch.ElapsedMilliseconds;
         var bypass = provider.TranslateManyAsync([new("en", "zh", "account", textKind: TranslationTextKind.IdentityMetadata)], default)
             .GetAwaiter().GetResult()[0];
+        var clocks = provider.TranslateManyAsync([
+            new("en", "zh", "2:00 AM", textKind: TranslationTextKind.Body),
+            new("en", "zh", "2:00 PM", textKind: TranslationTextKind.Body)], default).GetAwaiter().GetResult();
+        var weekday = new TranslationRequest("en", "zh", "Sunday", textKind: TranslationTextKind.Body)
+            { SourceSpans = [new("day", 0, 6, "Sunday")] };
+        var weekdays = provider.TranslateManyAsync([weekday, weekday], default).GetAwaiter().GetResult();
         var passed = first.IsSuccess && second.IsSuccess && first.ExecutionEvidence?.ActualBackend is not null
             && second.ExecutionEvidence?.ActualBackend is not null && bypass.ExecutionEvidence is null && worker.ProcessStartCount == 1;
         using (var output = new FileStream(reportPath, FileMode.CreateNew))
-            JsonSerializer.Serialize(output, new { Passed = passed, first, second, bypass, firstMs, secondMs,
+            JsonSerializer.Serialize(output, new { Passed = passed, first, second, bypass, clocks, weekdays, firstMs, secondMs,
                 worker.ProcessStartCount, Scope = "Synthetic local runtime evidence; not translation quality acceptance" },
                 new JsonSerializerOptions { WriteIndented = true });
         Console.WriteLine($"Machine runtime evidence: passed={passed}; report={reportPath}");

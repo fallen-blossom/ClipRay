@@ -285,13 +285,13 @@ public sealed class LiveTranslationSession : IDisposable
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (LiveTranslationWorkerRegistry.HasUnresolvedWorker)
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopSource.Token);
+        var token = linked.Token;
+        if (!await LiveTranslationWorkerRegistry.WaitForRetirementAsync(token).ConfigureAwait(false))
             throw new LiveTranslationPipelineException("stale-worker-still-running");
         if (Interlocked.Exchange(ref _started, 1) != 0)
             throw new InvalidOperationException("Live translation session can only be started once.");
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopSource.Token);
-        var token = linked.Token;
         if (_validateLayoutRegions)
         {
             await StartRegionValidatedAsync(token).ConfigureAwait(false);
@@ -461,6 +461,8 @@ public sealed class LiveTranslationSession : IDisposable
         var retryPartialViewport = false;
         var retryChangedText = false;
         var retryClippedRegion = false;
+        var layoutRecoveryPending = false;
+        byte[]? lastLayoutRecoveryAttemptHash = null;
         long? ambiguousCaretStartedAt = null;
         const long ambiguousCaretMaximumWaitMilliseconds = 750;
         long lastSemanticAttemptAt = -10_000;
@@ -470,6 +472,7 @@ public sealed class LiveTranslationSession : IDisposable
         const long semanticBackingPublishIntervalMilliseconds = 1_000;
         long lastSemanticBackingPublishedAt = -10_000;
         var pendingSemanticBackingRefresh = false;
+        long motionRevision = 0;
         var displayGate = new object();
         Task<LiveTranslationSemanticEvidence?>? semanticOwner = null;
         Task? semanticCleanupOwner = null;
@@ -480,28 +483,44 @@ public sealed class LiveTranslationSession : IDisposable
             lock (displayGate)
             {
                 if (token.IsCancellationRequested || displayed.Count == 0 && displayedReading.Count == 0) return;
-                if (current is null) InvalidateViewport();
+                if (current is null)
+                {
+                    InvalidateViewport();
+                    // Capture expiry clears the presentation, but the OCR
+                    // baseline still describes the last successfully captured
+                    // text. Rebuild the display even if those same pixels return.
+                    layoutRecoveryPending = true;
+                }
                 else InvalidateChanged(current);
             }
         });
         Bitmap Capture(out LiveTranslationPixelSnapshot snapshot)
         {
             var captured = _capture(_region);
-            snapshot = new LiveTranslationPixelSnapshot(captured);
-            watchdog.Captured(snapshot);
-            // Reading text has no overlay patch to trigger display invalidation.
-            // Check it on EVERY capture, including semantic-cache hits and while
-            // another region's OCR is still pending.
-            lock(displayGate)
+            try
             {
-                var retained=displayedReading.RetainUnchanged(snapshot);
-                if(!ReferenceEquals(retained,displayedReading))
+                snapshot = new LiveTranslationPixelSnapshot(captured);
+                watchdog.Captured(snapshot);
+                FollowVerifiedScroll(snapshot);
+                // Reading text has no overlay patch to trigger display invalidation.
+                // Check it on EVERY capture, including semantic-cache hits and while
+                // another region's OCR is still pending.
+                lock (displayGate)
                 {
-                    displayedReading=retained;
-                    PublishDisplayed(snapshot);
+                    var retained = displayedReading.RetainUnchanged(snapshot);
+                    if (!ReferenceEquals(retained, displayedReading))
+                    {
+                        displayedReading = retained;
+                        PublishDisplayed(snapshot);
+                    }
                 }
+                return captured;
             }
-            return captured;
+            catch
+            {
+                captured.Dispose();
+                throw;
+            }
         }
         SetState(LiveTranslationSessionState.Running);
         try
@@ -511,8 +530,9 @@ public sealed class LiveTranslationSession : IDisposable
                 var observationId = Interlocked.Increment(ref _observationId);
                 try
                 {
-                    using var captured = Capture(out var source);
-                    using var bitmap = new Bitmap(captured);
+                    var previousMotionRevision = motionRevision;
+                    using var bitmap = Capture(out var source);
+                    var followedScroll = motionRevision != previousMotionRevision;
                     var hash = source.FullHash();
                     var sourceHash = Convert.ToHexString(hash);
                     if (previousHash is not null && hash.AsSpan().SequenceEqual(previousHash))
@@ -524,12 +544,12 @@ public sealed class LiveTranslationSession : IDisposable
                                 RetryDisplayIfDue();
                         }
                     }
-                    if (_verifySource is not null && processedSource is not null
+                    if (!followedScroll && _verifySource is not null && processedSource is not null
                         && previousHash is not null && !hash.AsSpan().SequenceEqual(previousHash))
                     {
                         semanticUnknownStartedAt ??= ElapsedMilliseconds();
                         watchdog.Unknown();
-                        var (checkedLatest, evidence) = await ReadSemanticEvidenceAsync(bitmap)
+                        var (checkedLatest, evidence) = await ReadSemanticEvidenceAsync(bitmap, source)
                             .ConfigureAwait(false);
                         if (!checkedLatest)
                         {
@@ -557,7 +577,8 @@ public sealed class LiveTranslationSession : IDisposable
                             semanticUnknownStartedAt = null;
                             watchdog.Confirmed();
                             InvalidateChanged(source, sameSourceText: item =>
-                                evidence.MatchesStableGeometry(item, processedSource, source));
+                                evidence.MatchesStableGeometry(item, processedSource, source),
+                                latestEvidence: evidence);
                             FlushPendingSemanticBacking(source);
                             if (evidence.SameSourceStableGeometry(processedRegions, processedSource, source))
                             {
@@ -565,7 +586,14 @@ public sealed class LiveTranslationSession : IDisposable
                                 // checked on the next bounded OCR observation.
                                 processedSource = source;
                                 previousHash = hash;
-                                if (retryPartialViewport && partialRetry.IsDue)
+                                if (NeedsLayoutRecovery(hash))
+                                {
+                                    ReportCaptureDecision(new("layout_revalidation_retry", observationId, sourceHash));
+                                    await ProcessFrameAsync(bitmap, source, hash,
+                                        new([new Rectangle(0, 0, bitmap.Width, bitmap.Height)], false),
+                                        layoutRecovery: true).ConfigureAwait(false);
+                                }
+                                else if (retryPartialViewport && partialRetry.IsDue)
                                 {
                                     ReportCaptureDecision(new("semantic_partial_retry", observationId, sourceHash));
                                     await ProcessFrameAsync(bitmap, source, hash,
@@ -580,6 +608,7 @@ public sealed class LiveTranslationSession : IDisposable
                                 }
                                 continue;
                             }
+                            ClearLayoutRecovery();
                             retryChangedText = true;
                             ReportCaptureDecision(new("semantic_text_changed", observationId, sourceHash));
                         }
@@ -595,6 +624,17 @@ public sealed class LiveTranslationSession : IDisposable
                             processedSource, source, evidence is null ? processedRegions
                                 : processedRegions.Concat(evidence.CurrentRegions).ToArray());
                         await ProcessFrameAsync(bitmap, source, hash, semanticPlan).ConfigureAwait(false);
+                        continue;
+                    }
+                    // Withdrawal during motion is not evidence of a stable
+                    // replacement. Bypass the stability gate only for the
+                    // original pixels (or the verified same-text path above).
+                    if (NeedsLayoutRecovery(hash) && processedSource?.HasSamePixels(source) == true)
+                    {
+                        ReportCaptureDecision(new("layout_revalidation_retry", observationId, sourceHash));
+                        await ProcessFrameAsync(bitmap, source, hash,
+                            new([new Rectangle(0, 0, bitmap.Width, bitmap.Height)], false),
+                            layoutRecovery: true).ConfigureAwait(false);
                         continue;
                     }
                     if (retryPartialViewport && !partialRetry.IsDue)
@@ -728,7 +768,6 @@ public sealed class LiveTranslationSession : IDisposable
                         // Select returns every window both when all are stable and when
                         // the motion deadline expires. In either case process the newest
                         // captured pixels, not the frame from before the settling wait.
-                        using var latest = new Bitmap(stabilityProbe);
                         source = probeSource;
                         hash = source.FullHash();
                         changePlan = LiveTranslationChangePlanner.Analyze(
@@ -736,7 +775,7 @@ public sealed class LiveTranslationSession : IDisposable
                         ReportCaptureDecision(new("pipeline_scheduled", observationId,
                             Convert.ToHexString(hash), changePlan.Windows.Count,
                             changePlan.IsViewportReplacement, changePlan.IsIncidentalChange));
-                        await ProcessFrameAsync(latest, source, hash, changePlan).ConfigureAwait(false);
+                        await ProcessFrameAsync(stabilityProbe, source, hash, changePlan).ConfigureAwait(false);
                         continue;
                     }
 
@@ -781,10 +820,19 @@ public sealed class LiveTranslationSession : IDisposable
         }
 
         async Task<(bool Checked, LiveTranslationSemanticEvidence? Evidence)> ReadSemanticEvidenceAsync(
-            Bitmap bitmap, bool force = false)
+            Bitmap bitmap, LiveTranslationPixelSnapshot source, bool force = false)
         {
             if (_verifySource is null) return (false, null);
-            var requestedHash = new LiveTranslationPixelSnapshot(bitmap).FullHash();
+            var requestedHash = source.FullHash();
+            // A delayed probe can finish between polling and commit. Retire it
+            // before admitting the newest capture instead of consuming a forced
+            // verification opportunity with a result for unrelated pixels.
+            if (semanticOwner is { IsCompleted: true } prior
+                && !requestedHash.AsSpan().SequenceEqual(semanticSourceHash))
+            {
+                _ = prior.Exception;
+                semanticOwner = null;
+            }
             if (semanticOwner is null)
             {
                 var now = ElapsedMilliseconds();
@@ -826,21 +874,19 @@ public sealed class LiveTranslationSession : IDisposable
             }
             var recognizing = semanticOwner;
             var samePixels = requestedHash.AsSpan().SequenceEqual(semanticSourceHash);
-            if (!samePixels && !recognizing.IsCompleted) return (true, null);
+            if (!samePixels) return (true, null);
             try
             {
                 var result = await recognizing.WaitAsync(TimeSpan.FromMilliseconds(300), _timeProvider, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 semanticOwner = null;
-                // Delayed OCR belongs to the pixels it actually read. Never use
-                // it as a witness for the latest changed capture.
-                return (true, samePixels ? result : null);
+                return (true, result);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 throw;
             }
-            catch (TimeoutException)
+            catch (TimeoutException) when (!recognizing.IsFaulted)
             {
                 return (true, null);
             }
@@ -872,7 +918,7 @@ public sealed class LiveTranslationSession : IDisposable
         }
 
         async Task ProcessFrameAsync(Bitmap bitmap, LiveTranslationPixelSnapshot source,
-            byte[] sourceHash, LiveTranslationChangePlan changePlan)
+            byte[] sourceHash, LiveTranslationChangePlan changePlan, bool layoutRecovery = false)
         {
             if (semanticOwner is { IsCompleted: false })
             {
@@ -892,13 +938,13 @@ public sealed class LiveTranslationSession : IDisposable
             // No region can grow an unbounded queue behind the OCR semaphore.
             var fullWindow = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
             var selectedWindow = _scheduleRegions && !firstViewport
-                && !retryPartialViewport && !retryClippedRegion && changePlan.Windows.Count > 0
+                && !layoutRecovery && !retryPartialViewport && !retryClippedRegion && changePlan.Windows.Count > 0
                 ? regionScheduler.Select(changePlan.Windows, processedRegions)
                 : fullWindow;
             IReadOnlyList<Rectangle> windows = [selectedWindow];
             var regional = selectedWindow != fullWindow;
             var regionWork = new LiveTranslationRegionWork(selectedWindow,
-                Convert.ToHexString(source.Hash(selectedWindow)));
+                Convert.ToHexString(regional ? source.Hash(selectedWindow) : sourceHash));
             var identity = new LiveTranslationWorkIdentity(
                 Interlocked.Increment(ref _captureId),
                 Interlocked.Increment(ref _pipelineId),
@@ -922,13 +968,12 @@ public sealed class LiveTranslationSession : IDisposable
                     selectedWindow.X, selectedWindow.Y) : frame;
             }, workerCancellation.Token);
             var detachedWorker = false;
-            Diagnostic?.Invoke(this, new("pipeline_started", identity,
-                LiveTranslationViewportResultState.Pending));
-
             var staleViewport = false;
             LiveTranslationSemanticEvidence? workerSourceEvidence = null;
             try
             {
+                Diagnostic?.Invoke(this, new("pipeline_started", identity,
+                    LiveTranslationViewportResultState.Pending));
                 while (!translating.IsCompleted)
                 {
                     using var pollCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -940,6 +985,24 @@ public sealed class LiveTranslationSession : IDisposable
                     }
                     token.ThrowIfCancellationRequested();
                     using var probe = Capture(out var probeSource);
+                    if (identity.ViewportGeneration != ViewportGeneration)
+                    {
+                        // Exact source pixels already moved the visible objects.
+                        // An older worker cannot replace their new coordinates.
+                        staleViewport = true;
+                        workerCancellation.Cancel();
+                        break;
+                    }
+                    // Exact equality already certifies the worker's source.
+                    // Avoid queueing a competing OCR observation on the same
+                    // recognition gate or delaying a completed translation.
+                    if (source.HasSamePixels(probeSource))
+                    {
+                        // A previously displayed translation still needs to
+                        // match these pixels while its replacement is pending.
+                        InvalidateChanged(probeSource);
+                        continue;
+                    }
                     var probePlan = LiveTranslationChangePlanner.Analyze(source, probeSource, processedRegions);
                     var replacesViewport = probePlan.IsViewportReplacement;
                     LiveTranslationSemanticEvidence? probeEvidence = null;
@@ -948,9 +1011,9 @@ public sealed class LiveTranslationSession : IDisposable
                         // Separate moving video bands can look like scrolling pixels.
                         // Compare this worker's actual source text and geometry before
                         // canceling; the previously displayed viewport may be unrelated.
-                        workerSourceEvidence ??= (await ReadSemanticEvidenceAsync(bitmap, force: true)
+                        workerSourceEvidence ??= (await ReadSemanticEvidenceAsync(bitmap, source, force: true)
                             .ConfigureAwait(false)).Evidence;
-                        probeEvidence = (await ReadSemanticEvidenceAsync(probe, force: true)
+                        probeEvidence = (await ReadSemanticEvidenceAsync(probe, probeSource, force: true)
                             .ConfigureAwait(false)).Evidence;
                         // Queue timeout/failure is unknown, never evidence that
                         // the worker source was replaced. Extra OCR candidates in
@@ -970,12 +1033,13 @@ public sealed class LiveTranslationSession : IDisposable
                         {
                             var (checkedLatest, evidence) = probeEvidence is not null
                                 ? (true, probeEvidence)
-                                : await ReadSemanticEvidenceAsync(probe).ConfigureAwait(false);
+                                : await ReadSemanticEvidenceAsync(probe, probeSource).ConfigureAwait(false);
                             if (checkedLatest)
                                 InvalidateChanged(probeSource,
                                     sameSourceText: evidence is null
                                         ? static _ => false : item =>
-                                            evidence.MatchesStableGeometry(item, source, probeSource));
+                                            evidence.MatchesStableGeometry(item, source, probeSource),
+                                    latestEvidence: evidence);
                         }
                     }
                     if (replacesViewport)
@@ -1035,21 +1099,39 @@ public sealed class LiveTranslationSession : IDisposable
 
                 // The retained entries carry their own source pixels, so this does
                 // not relabel an old translation with this crop's source version.
-                if (regional && displayedFrame is not null)
-                    completed = LiveTranslationRegionScheduler.Merge(completed, displayedFrame,
-                        displayed.RetainUnchanged(source).Items, selectedWindow,
-                        displayedReading.RetainUnchanged(source).Items);
-                var candidateCache = layoutCache.Fork();
-                completed = candidateCache.Update(completed, windows, displayed.ExactUnchangedItems(source)) with
+                var emptySource = completed.SourceRegions.Count == 0 && completed.LayoutItems.Count == 0
+                    && completed.ExpectedLayoutCount == 0 && completed.ErrorCategory == "Scope:partial-or-failed";
+                if (regional && emptySource)
+                {
+                    // Empty OCR in a crop confirms only the selected window.
+                    // The normal regional merge/commit keeps sibling work dirty.
+                    completed = completed with
+                    {
+                        ErrorCategory = "none",
+                        ResultState = LiveTranslationViewportResultState.Ready,
+                    };
+                }
+                LiveTranslationLayoutCache candidateCache;
+                IReadOnlyList<InPlaceLayoutItem> exactAnchors;
+                lock (displayGate)
+                {
+                    if (regional && displayedFrame is not null)
+                        completed = LiveTranslationRegionScheduler.Merge(completed, displayedFrame,
+                            displayed.RetainUnchanged(source).Items, selectedWindow,
+                            displayedReading.RetainUnchanged(source).Items);
+                    candidateCache = layoutCache.Fork();
+                    exactAnchors = displayed.ExactUnchangedItems(source);
+                }
+                completed = candidateCache.Update(completed, windows, exactAnchors) with
                 { WorkIdentity = identity, RegionWork = regionWork };
                 using var currentBitmap = Capture(out var current);
-                if (completed.SourceRegions.Count == 0 && completed.LayoutItems.Count == 0
-                    && completed.ExpectedLayoutCount == 0 && completed.ErrorCategory == "Scope:partial-or-failed")
+                if (identity.ViewportGeneration != ViewportGeneration) return;
+                if (!regional && emptySource)
                 {
-                    var stillEmpty = sourceHash.AsSpan().SequenceEqual(current.FullHash());
+                    var stillEmpty = source.HasSamePixels(current);
                     if (!stillEmpty && _verifySource is not null)
                     {
-                        var (_, evidence) = await ReadSemanticEvidenceAsync(currentBitmap, force: true)
+                        var (_, evidence) = await ReadSemanticEvidenceAsync(currentBitmap, current, force: true)
                             .ConfigureAwait(false);
                         stillEmpty = evidence?.SameSourceStableGeometry([]) == true;
                     }
@@ -1068,6 +1150,8 @@ public sealed class LiveTranslationSession : IDisposable
                     pendingSemanticBackingRefresh = false;
                     retryPartialViewport = false;
                     retryChangedText = false;
+                    retryClippedRegion = false;
+                    ClearLayoutRecovery();
                     partialRetry.Reset();
                     LastErrorCategory = "none";
                     ReportCaptureDecision(new("empty_source_waiting", Interlocked.Read(ref _observationId),
@@ -1077,33 +1161,57 @@ public sealed class LiveTranslationSession : IDisposable
                     ReportStatus("等待文字…");
                     return;
                 }
-                var currentPlan = LiveTranslationChangePlanner.Analyze(source, current, completed.SourceRegions);
                 var candidate = LiveTranslationRegionWitness.Create(source, completed.LayoutItems);
                 Func<InPlaceLayoutItem, bool>? sameSourceText = null;
-                var sourceGeometryVerified = false;
+                LiveTranslationSemanticEvidence? latestEvidence = null;
                 if (_verifySource is not null
-                    && !sourceHash.AsSpan().SequenceEqual(current.FullHash()))
+                    && !source.HasSamePixels(current))
                 {
-                    var (_, evidence) = await ReadSemanticEvidenceAsync(currentBitmap, force: true)
+                    var (_, evidence) = await ReadSemanticEvidenceAsync(currentBitmap, current, force: true)
                         .ConfigureAwait(false);
+                    // A slow verifier is still working, not a failed translation.
+                    // If nothing can be shown by pixels alone, keep this result
+                    // while sampling the newest viewport. Never make an exact
+                    // sibling or a verified reading wait for unrelated OCR.
+                    if (evidence is null && semanticOwner is not null && candidate.Count > 0
+                        && candidate.ExactUnchangedItems(current).Count == 0
+                        && LiveTranslationReadingWitness.Create(source, completed.ReadingCandidates.Count > 0
+                            ? completed.ReadingCandidates : completed.ReadingItems).RetainUnchanged(current).Count == 0)
+                    {
+                        var waitingSince = ElapsedMilliseconds();
+                        while (semanticOwner is { } pending && ElapsedMilliseconds() - waitingSince
+                            < semanticUnknownMaximumWaitMilliseconds)
+                        {
+                            if (!pending.IsCompleted)
+                                await Task.WhenAny(pending, Task.Delay(TimeSpan.FromMilliseconds(100), _timeProvider, token))
+                                    .ConfigureAwait(false);
+                            token.ThrowIfCancellationRequested();
+                            using var refreshed = Capture(out current);
+                            if (identity.ViewportGeneration != ViewportGeneration) return;
+                            if (source.HasSamePixels(current) || candidate.ExactUnchangedItems(current).Count > 0) break;
+                            InvalidateChanged(current);
+                            if (!pending.IsCompleted) continue;
+                            (_, evidence) = await ReadSemanticEvidenceAsync(refreshed, current, force: true)
+                                .ConfigureAwait(false);
+                        }
+                    }
                     sameSourceText = evidence is null
                         ? static _ => false : item =>
                             evidence.MatchesStableGeometry(item, source, current);
-                    sourceGeometryVerified = evidence is not null
-                        && evidence.SameSourceStableGeometry(completed.SourceRegions, source, current);
+                    latestEvidence = evidence;
                 }
-                if (!currentPlan.IsIncidentalChange)
-                    InvalidateChanged(current, sameSourceText: sameSourceText);
+                var currentPlan = LiveTranslationChangePlanner.Analyze(source, current, completed.SourceRegions);
+                if (!currentPlan.IsIncidentalChange || latestEvidence is not null)
+                    InvalidateChanged(current, sameSourceText: sameSourceText, latestEvidence: latestEvidence);
                 var commit = LiveTranslationViewportCommitPolicy.Commit(
                     source, current, completed.SourceRegions, candidate, completed,
-                    sameSourceText, sourceGeometryVerified);
+                    sameSourceText, latestEvidence);
                 if (commit.State == LiveTranslationViewportCommitState.Stale)
                 {
                     InvalidateViewport(current);
                     Diagnostic?.Invoke(this, new("pipeline_completed", identity,
                         LiveTranslationViewportResultState.Stale, commit.Metrics));
-                    // A rejected crop cannot advance sibling source versions.
-                    if (!regional) processedSource = source;
+                    // A rejected viewport cannot advance its OCR baseline.
                     previousHash = null;
                     return;
                 }
@@ -1117,8 +1225,34 @@ public sealed class LiveTranslationSession : IDisposable
                     ? LiveTranslationViewportResultState.AcceptablePartial : resultState;
                 var resultError = commit.Quarantined.Count > 0 && completed.ErrorCategory == "none"
                     ? "layout-quarantined" : completed.ErrorCategory;
+                var layoutOnlyFailure = completed.ErrorCategory.StartsWith("Layout:", StringComparison.Ordinal)
+                    || completed.ErrorCategory == "none" && commit.Quarantined.Count > 0;
                 Diagnostic?.Invoke(this, new("pipeline_completed", identity,
                     viewportResultState, commit.Metrics, resultError, commit.Quarantined));
+                if (!LiveTranslationViewportResultPolicy.CanPresent(resultState)
+                    && layoutRecovery && layoutOnlyFailure)
+                {
+                    // This scene has already received its one planner recovery.
+                    // Keep the source visible and wait for a different capture;
+                    // re-entering the generic exception path would clear the hash
+                    // and retry the same impossible placement indefinitely.
+                    lock (displayGate)
+                    {
+                        if (identity.ViewportGeneration != ViewportGeneration) return;
+                        processedRegions.Clear();
+                        processedRegions.AddRange(completed.SourceRegions);
+                        processedSource = source;
+                        previousHash = sourceHash;
+                        lastLayoutRecoveryAttemptHash = sourceHash;
+                        retryPartialViewport = false;
+                        retryChangedText = false;
+                        retryClippedRegion = false;
+                        partialRetry.Reset();
+                        LastErrorCategory = resultError;
+                    }
+                    ReportStatus("当前空间不足 · 保留原文，画面变化后重试");
+                    return;
+                }
                 if (!LiveTranslationViewportResultPolicy.CanPresent(resultState))
                     throw new LiveTranslationPipelineException(
                         completed.ErrorCategory == "none" ? "viewport-result-failed" : completed.ErrorCategory);
@@ -1127,6 +1261,10 @@ public sealed class LiveTranslationSession : IDisposable
                 lock (displayGate)
                 {
                     if (identity.ViewportGeneration != ViewportGeneration) return;
+                    // Witness refresh/quarantine may replace or remove items.
+                    // The next candidate must stabilize against exactly this
+                    // committed render snapshot, never the pre-commit layout.
+                    candidateCache.Commit(commit.Witness.Items);
                     layoutCache = candidateCache;
                     displayed = commit.Witness;
                     displayedReading = commit.ReadingWitness;
@@ -1146,7 +1284,14 @@ public sealed class LiveTranslationSession : IDisposable
                     processedSource = nextProcessedSource;
                     previousHash = processedSource.FullHash();
                     retryClippedRegion = false;
-                    retryPartialViewport = resultState == LiveTranslationViewportResultState.AcceptablePartial;
+                    var unresolvedLayoutRecovery = layoutRecovery && layoutOnlyFailure
+                        && resultState == LiveTranslationViewportResultState.AcceptablePartial;
+                    // Only a completed layout-only recovery consumes this
+                    // capture's revalidation. OCR/transport failures can retry.
+                    if (unresolvedLayoutRecovery) lastLayoutRecoveryAttemptHash = sourceHash;
+                    else ClearLayoutRecovery();
+                    retryPartialViewport = resultState == LiveTranslationViewportResultState.AcceptablePartial
+                        && !unresolvedLayoutRecovery;
                     retryChangedText = false;
                     if (retryPartialViewport)
                     {
@@ -1204,10 +1349,81 @@ public sealed class LiveTranslationSession : IDisposable
             }
         }
 
+        void FollowVerifiedScroll(LiveTranslationPixelSnapshot current)
+        {
+            lock (displayGate)
+            {
+                if (token.IsCancellationRequested || displayedFrame is null || displayed.Count == 0) return;
+                var projection = displayed.FollowVerticalMotion(current, token);
+                if (!projection.HasMovement) return;
+
+                var prior = displayedFrame;
+                var movedRegions = projection.Objects.Where(pair => pair.Previous.SourceRegion is not null
+                        && pair.Current.SourceRegion is not null)
+                    .ToDictionary(pair => pair.Previous.SourceRegion!.Id, pair => pair.Current.SourceRegion!, StringComparer.Ordinal);
+                var deltas = projection.Objects.Select(pair => (int)Math.Round(pair.Current.Bounds.Y - pair.Previous.Bounds.Y))
+                    .Where(delta => delta != 0).Distinct().ToArray();
+                var baseline = processedSource;
+                VisualTextRegion? Project(VisualTextRegion region)
+                {
+                    if (movedRegions.TryGetValue(region.Id, out var mapped)) return mapped;
+                    var bounds = Rectangle.FromLTRB((int)Math.Floor(region.Bounds.Left),
+                        (int)Math.Floor(region.Bounds.Top), (int)Math.Ceiling(region.Bounds.Right),
+                        (int)Math.Ceiling(region.Bounds.Bottom));
+                    if (baseline is null) return null;
+                    if (baseline.MatchesAt(current, bounds, 0, 0)) return region;
+                    var candidates = deltas.Where(delta => baseline.MatchesAt(current, bounds, 0, delta)).ToArray();
+                    if (candidates.Length != 1) return null;
+                    return LiveTranslationFrameCoordinates.Translate(new("motion", "witnessed", [])
+                        { SourceRegions = [region] }, 0, candidates[0]).SourceRegions[0];
+                }
+                var regions = prior.SourceRegions.Select(Project).OfType<VisualTextRegion>().ToArray();
+                var byId = regions.ToDictionary(region => region.Id, StringComparer.Ordinal);
+                var expected = (prior.ExpectedLayoutRegions ?? []).Select(region =>
+                    byId.GetValueOrDefault(region.Id)).OfType<VisualTextRegion>().ToArray();
+                var reading = displayedReading.Items.Where(item => byId.ContainsKey(item.Region.Id))
+                    .Select(item => item with { Region = byId[item.Region.Id] }).ToArray();
+
+                Interlocked.Increment(ref _viewportGeneration);
+                DiscardDisplayCandidate();
+                displayed = projection.Witness;
+                layoutCache.CommitMapped(projection.Objects);
+                displayedReading = LiveTranslationReadingWitness.Create(current, reading);
+                displayedFrame = prior with
+                {
+                    LayoutItems = displayed.Items, SourceRegions = regions,
+                    ReadingItems = displayedReading.Items, ReadingCandidates = displayedReading.Items,
+                    ExpectedLayoutRegions = expected,
+                    ExpectedLayoutCount = Math.Max(expected.Length, displayed.Count),
+                    ExpectedPrimaryLayoutCount = expected.Count(region => region.Role is VisualTextRole.Body or VisualTextRole.Heading),
+                    ExpectedPrimaryLayoutArea = expected.Where(region => region.Role is VisualTextRole.Body or VisualTextRole.Heading)
+                        .Sum(region => region.Bounds.Width * region.Bounds.Height),
+                    Status = "scroll-followed", ResultState = LiveTranslationViewportResultState.AcceptablePartial,
+                    ErrorCategory = "region-pending",
+                };
+                processedRegions.Clear();
+                processedRegions.AddRange(regions);
+                // Keep the unprocessed source baseline. New exposed rows and
+                // changed labels must still reach OCR; following old objects
+                // cannot declare the rest of this capture processed.
+                retryChangedText = true;
+                ClearLayoutRecovery();
+                pendingSemanticBackingRefresh = false;
+                motionRevision++;
+                var revision = Interlocked.Increment(ref _displayRevision);
+                var generation = Interlocked.Increment(ref _generation);
+                ReportCaptureDecision(new("scroll_followed", Interlocked.Read(ref _observationId),
+                    Convert.ToHexString(current.FullHash()), projection.Objects.Count));
+                if (!token.IsCancellationRequested)
+                    PublishDisplayCandidate(new(displayedFrame, generation, ViewportGeneration, revision));
+            }
+        }
+
         void InvalidateViewport(LiveTranslationPixelSnapshot? current = null)
         {
             lock (displayGate)
             {
+                ClearLayoutRecovery();
                 Interlocked.Increment(ref _viewportGeneration);
                 if (current is not null && (displayed.Count > 0 || displayedReading.Count > 0))
                 {
@@ -1217,6 +1433,7 @@ public sealed class LiveTranslationSession : IDisposable
                     return;
                 }
                 displayed = LiveTranslationRegionWitness.Empty;
+                layoutCache.Commit([]);
                 displayedReading = LiveTranslationReadingWitness.Empty;
                 displayedFrame = null;
                 DiscardDisplayCandidate();
@@ -1228,19 +1445,22 @@ public sealed class LiveTranslationSession : IDisposable
 
         void InvalidateChanged(LiveTranslationPixelSnapshot current,
             bool allowIncidentalOutsideText = false,
-            Func<InPlaceLayoutItem, bool>? sameSourceText = null)
+            Func<InPlaceLayoutItem, bool>? sameSourceText = null,
+            LiveTranslationSemanticEvidence? latestEvidence = null)
         {
             lock (displayGate)
             {
                 var retained = sameSourceText is not null
-                    ? displayed.RetainForViewportCommit(current, sameSourceText, processedRegions)
+                    ? displayed.RetainForViewportCommit(current, sameSourceText, processedRegions, latestEvidence)
                     : allowIncidentalOutsideText
                     ? displayed.AdvanceIncidentalChange(current)
                     : displayed.RetainUnchanged(current);
-                var retainedReading=displayedReading.RetainUnchanged(current);
+                var retainedReading=displayedReading.RetainUnchanged(current, latestEvidence);
                 var readingChanged=!ReferenceEquals(retainedReading,displayedReading);
                 displayedReading=retainedReading;
                 if (ReferenceEquals(retained, displayed) && !readingChanged) return;
+                if (retained.Count < displayed.Count)
+                    layoutRecoveryPending = true;
                 var onlyAdvancedOutsideText = allowIncidentalOutsideText
                     && retained.Count == displayed.Count;
                 var samePresentation = retained.Count == displayed.Count
@@ -1249,6 +1469,7 @@ public sealed class LiveTranslationSession : IDisposable
                 var sameTextBackingOnly = sameSourceText is not null
                     && retained.Count == displayed.Count;
                 displayed = retained;
+                layoutCache.Commit(displayed.Items);
                 if (!readingChanged && (onlyAdvancedOutsideText || samePresentation)) return;
                 if (sameTextBackingOnly && !readingChanged)
                 {
@@ -1262,6 +1483,22 @@ public sealed class LiveTranslationSession : IDisposable
                 }
                 pendingSemanticBackingRefresh = false;
                 PublishDisplayed(current);
+            }
+        }
+
+        bool NeedsLayoutRecovery(byte[] sourceHash)
+        {
+            lock (displayGate)
+                return layoutRecoveryPending && (lastLayoutRecoveryAttemptHash is null
+                    || !sourceHash.AsSpan().SequenceEqual(lastLayoutRecoveryAttemptHash));
+        }
+
+        void ClearLayoutRecovery()
+        {
+            lock (displayGate)
+            {
+                layoutRecoveryPending = false;
+                lastLayoutRecoveryAttemptHash = null;
             }
         }
 
@@ -1283,6 +1520,7 @@ public sealed class LiveTranslationSession : IDisposable
         {
             lock (displayGate)
             {
+                layoutCache.Commit(displayed.Items);
                 var revision = Interlocked.Increment(ref _displayRevision);
                 var generation = Interlocked.Increment(ref _generation);
                 if (displayedFrame is null)
@@ -1302,6 +1540,7 @@ public sealed class LiveTranslationSession : IDisposable
                 if (!LiveTranslationViewportResultPolicy.CanPresent(state))
                 {
                     displayed = LiveTranslationRegionWitness.Empty;
+                    layoutCache.Commit([]);
                     displayedReading = LiveTranslationReadingWitness.Empty;
                     displayedFrame = null;
                     DiscardDisplayCandidate();
@@ -1386,7 +1625,25 @@ internal static class LiveTranslationWorkerRegistry
 {
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Task, byte> Workers = new();
     private static readonly System.Collections.Concurrent.ConcurrentQueue<Exception> CleanupFailures = new();
-    internal static bool HasUnresolvedWorker => !Workers.IsEmpty || !CleanupFailures.IsEmpty;
+    private static readonly TimeSpan RestartGrace = TimeSpan.FromMilliseconds(500);
+    internal static bool HasUnresolvedWorker =>
+        !Workers.IsEmpty && Workers.Keys.Any(static worker => !worker.IsCompletedSuccessfully)
+        || !CleanupFailures.IsEmpty;
+
+    internal static async Task<bool> WaitForRetirementAsync(CancellationToken token, TimeSpan? observation = null)
+    {
+        if (!HasUnresolvedWorker) return true;
+        if (!CleanupFailures.IsEmpty) return false;
+        // A stopped session may still be unwinding cooperative OCR or startup
+        // work. Give physical ownership a short chance to retire before refusing
+        // restart. Waiting never cancels or admits a second worker over it.
+        try { await Task.WhenAll(Workers.Keys).WaitAsync(observation ?? RestartGrace, token).ConfigureAwait(false); }
+        catch (TimeoutException) { return !HasUnresolvedWorker; }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch { return false; }
+        return !HasUnresolvedWorker;
+    }
+
     // Business cancellation/failure is observed after the native call returns.
     // Only physical resource cleanup determines retirement success.
     internal static async Task ObserveCleanupAsync(Task work, Task resourcesReleased)

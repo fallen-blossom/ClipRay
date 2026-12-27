@@ -18,10 +18,53 @@ internal static class ReadableParagraphLayoutTests
         SmoothGradientKeepsReadableSourceSize();
         GraphicAndSelectionBoundariesRemainProtected();
         ControlsKeepTheirOriginalContainer();
+        HeadingsUseOnlyVerifiedRowSpace();
         ConstrainedTranslationDoesNotBecomeUnreadablySmall();
         LargerStyleRunsHaveUnclippedLineHeight();
         LiveRefreshRebuildsGeometryAndPixelWitness();
         Console.WriteLine("READABLE_PARAGRAPH_LAYOUT_PASSED");
+    }
+
+    private static void HeadingsUseOnlyVerifiedRowSpace()
+    {
+        using var source = new Bitmap(500, 90, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(source)) graphics.Clear(Color.White);
+        var bounds = new PixelRect(20, 20, 50, 34);
+        var line = new OcrTextBlock("NFL", bounds, [new("NFL", bounds)])
+            { SelectionBounds = new(0, 0, source.Width, source.Height) };
+        var region = new VisualTextRegion("heading", "NFL", [line], bounds,
+            VisualTextRole.Heading, VisualStructureConfidence.High);
+        var style = new SourceVisualStyle(Color.Black, 18, 28, SourceFontWeight.Normal,
+            SourceFontCategory.SansSerif, false, SourceTextAlignment.Left, 0, VisualStyleConfidence.High, 24);
+        const string target = "NFL 国家橄榄球联盟";
+        var expanded = ReadableParagraphLayout.Allocate(source, region, [region], target, style, []);
+        Check(expanded.Width > bounds.Width && expanded.Height == bounds.Height,
+            "A one-line heading ignored clear horizontal space or changed its row height.");
+        var fieldLine = line with { WhitespaceRepair = OcrNativeWhitespaceRepair.FieldBoundaryEvidence };
+        var fieldRow = region with { Role = VisualTextRole.Body, Lines = [fieldLine] };
+        var fieldSpace = ReadableParagraphLayout.Allocate(source, fieldRow, [fieldRow], target, style, []);
+        Check(fieldSpace.Width > bounds.Width && fieldSpace.Height == bounds.Height,
+            "An independently painted record row was wrapped instead of using verified row space.");
+        var prose = fieldRow with { Lines = [line] };
+        Check(ReadableParagraphLayout.Allocate(source, prose, [prose], target, style, []).Width == bounds.Width,
+            "Ordinary body text borrowed horizontal space without a physical field-row observation.");
+
+        var otherBounds = new PixelRect(100, 20, 80, 34);
+        var other = new VisualTextRegion("neighbor", "Close", [], otherBounds,
+            VisualTextRole.Control, VisualStructureConfidence.High);
+        var blocked = ReadableParagraphLayout.Allocate(source, region, [region, other], target, style, []);
+        Check(blocked.Right < other.Bounds.Left, "A heading invaded a neighboring label.");
+
+        var limited = region with { Lines = [line with { SelectionBounds = bounds }] };
+        var selected = ReadableParagraphLayout.Allocate(source, limited, [limited], target, style, []);
+        Check(selected == bounds, "A heading expanded outside the user selection.");
+        var clipped = region with { Lines = [line with { SelectionBounds = new(20, 21, 400, 60) }] };
+        Check(ReadableParagraphLayout.Allocate(source, clipped, [clipped], target, style, []) == bounds,
+            "A partially clipped source line authorized new text space.");
+
+        using (var graphics = Graphics.FromImage(source)) graphics.FillRectangle(Brushes.Blue, 100, 20, 10, 34);
+        var graphic = ReadableParagraphLayout.Allocate(source, region, [region], target, style, []);
+        Check(graphic == bounds, "A heading expanded into an unrecognized graphic.");
     }
 
     private static void SmoothGradientKeepsReadableSourceSize()
@@ -48,7 +91,9 @@ internal static class ReadableParagraphLayoutTests
         var result = new TranslationResult(true, Translated, "controlled");
         var plan = InPlaceLayoutService.BuildRegionPlan(source, [region], [result]);
         Check(plan.Items.Count == 0 && plan.Rejections.Any(item => item.Reason == "text-does-not-fit"),
-            "An overlong control label was squeezed into unreadable text.");
+            "An overlong control label was squeezed into unreadable text: "
+                + System.Text.Json.JsonSerializer.Serialize(new { Items = plan.Items.Select(item => new {
+                    item.Bounds, item.SourceStyle, item.TextLayout }), plan.Rejections }));
         var shorter = InPlaceLayoutService.BuildRegionPlan(source, [region], [new(true, "保存更改", "controlled")]);
         Check(shorter.Items.Count == 1 && shorter.Items[0].TextLayout!.FontSizePixels >= 9,
             "A normal label stopped rendering at a readable size.");
@@ -67,8 +112,9 @@ internal static class ReadableParagraphLayoutTests
             "Paragraph did not use bounded blank space to wrap.");
         using var patchStream = new System.IO.MemoryStream(item.MaskedPatchPng!);
         using var patch = new Bitmap(patchStream);
-        Check(patch.Width == (int)item.Bounds.Width && patch.Height == (int)item.Bounds.Height,
-            "Expanded text container would stretch the original erasure patch.");
+        Check(patch.Width == (int)item.PatchBounds.Width && patch.Height == (int)item.PatchBounds.Height
+            && item.PatchBounds.Height == region.Bounds.Height,
+            "Text expansion changed the source erasure geometry.");
         for (var y = (int)region.Bounds.Height; y < patch.Height; y++)
         for (var x = 0; x < patch.Width; x++)
             Check(patch.GetPixel(x, y).A == 0, "Borrowed blank space acquired an opaque erasure.");
@@ -161,14 +207,19 @@ internal static class ReadableParagraphLayoutTests
         var snapshot = new LiveTranslationPixelSnapshot(current);
         var retained = LiveTranslationRegionWitness.Create(new(source), [initial])
             .RetainForViewportCommit(snapshot, static _ => true, [region]);
-        Check(retained.Count == 1 && retained.Items[0].Bounds == region.Bounds,
-            "Live backing refresh kept old expanded geometry after blank space acquired a graphic.");
-        using var stream = new System.IO.MemoryStream(retained.Items[0].MaskedPatchPng!);
+        Check(retained.Count == 0,
+            "Appearance refresh kept a stale placement after its text space acquired a graphic.");
+        // Space changes return to the planner, never to an untracked witness reflow.
+        var replanned = InPlaceLayoutService.BuildRegionPlan(current, [region], [new(true, translated, "controlled")]);
+        Check(replanned.Items.Count == 1 && replanned.Items[0].Bounds == region.Bounds,
+            "The current-frame planner did not recover a readable local placement.");
+        using var stream = new System.IO.MemoryStream(replanned.Items[0].MaskedPatchPng!);
         using var patch = new Bitmap(stream);
-        Check(patch.Height == (int)retained.Items[0].Bounds.Height, "Refreshed patch would be stretched to an old container.");
-        using var raster = TranslatedSelectionRenderer.Render(current, new(0, 0, current.Width, current.Height), retained.Items);
+        Check(patch.Height == (int)replanned.Items[0].PatchBounds.Height, "Refreshed patch would be stretched to an old container.");
+        using var raster = TranslatedSelectionRenderer.Render(current, new(0, 0, current.Width, current.Height), replanned.Items);
         Check(raster.GetPixel(icon.Left + 2, icon.Top + 2).ToArgb() == Color.Blue.ToArgb(), "Live refresh covered the new graphic.");
-        Check(retained.RetainUnchanged(snapshot).Count == 1, "Refreshed geometry did not retain its matching pixel witness.");
+        Check(LiveTranslationRegionWitness.Create(snapshot, replanned.Items).RetainUnchanged(snapshot).Count == 1,
+            "The replanned geometry did not retain its matching pixel witness.");
     }
 
     private static Bitmap Create(out VisualTextRegion region, bool gradient = false)

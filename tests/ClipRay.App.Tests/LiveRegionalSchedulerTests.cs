@@ -86,6 +86,7 @@ internal static class LiveRegionalSchedulerTests
 
     public static void RegionalRefreshKeepsSiblingAndUsesCropCoordinates()
     {
+        CurrentNeighbourIsNotOwnedByTheCropContext();
         var firstBounds = new PixelRect(30, 20, 110, 25);
         var secondBounds = new PixelRect(300, 110, 120, 25);
         var first = Item("stable body", "稳定正文", firstBounds);
@@ -138,6 +139,24 @@ internal static class LiveRegionalSchedulerTests
             || latest.LayoutItems.Single(item => item.Text == "新正文").SourceRegion?.Bounds != secondBounds
             || latest.ExpectedLayoutCount != 2 || latest.ResultState != LiveTranslationViewportResultState.Ready)
             throw new Exception("A regional refresh rebuilt/lost an unrelated sibling or committed crop-local geometry.");
+    }
+
+    private static void CurrentNeighbourIsNotOwnedByTheCropContext()
+    {
+        var stable = Item("Weekly meeting summary.txt", "每周会议摘要.txt", new(274, 209, 318, 35));
+        var departed = Item("Personal reading journal.txt", "个人阅读记录.txt", new(275, 257, 300, 33));
+        var updated = Item("Updated household budget.txt", "更新的家庭预算.txt", new(280, 260, 329, 28));
+        var previous = Frame(stable, departed) with
+        {
+            SourceRegions = [stable.SourceRegion! with { Bounds = new(274, 209, 318, 33) }, departed.SourceRegion!],
+        };
+        // The stable render keeps its witnessed 35px source footprint; the next
+        // detector and the change planner see a 33px box. The padded crop starts
+        // in that old margin, while its actual recognised text is another row.
+        var result = LiveTranslationRegionScheduler.Merge(Frame(updated), previous, [stable], new(232, 243, 600, 70));
+        if (result.LayoutItems.Count != 2 || !ReferenceEquals(result.LayoutItems[0], stable)
+            || result.LayoutItems.Any(item => item.Text == departed.Text))
+            throw new Exception("A crop context margin removed a currently witnessed neighbouring row or retained changed text.");
     }
 
     public static void UnknownPixelChangeAndRealScrollCannotReuseOldBody()
@@ -383,6 +402,12 @@ internal static class LiveRegionalSchedulerTests
             .RetainForViewportCommit(new(current), static _ => true, [region]);
         var actual = retained.Items.Single();
         var colors = actual.TextLayout!.StyleRuns.Select(run => run.Style.ForegroundColor.ToArgb()).ToArray();
+        if (actual.Bounds != initial.Bounds || actual.TextLayout.FontSizePixels != initial.TextLayout!.FontSizePixels
+            || actual.TextLayout.LineHeightPixels != initial.TextLayout.LineHeightPixels
+            || actual.TextLayout.BaselineOffsetPixels != initial.TextLayout.BaselineOffsetPixels
+            || actual.TextLayout.RenderPlan?.OriginX != initial.TextLayout.RenderPlan?.OriginX
+            || actual.TextLayout.RenderPlan?.OriginY != initial.TextLayout.RenderPlan?.OriginY)
+            throw new Exception("A pure color/backing refresh changed committed paragraph geometry.");
         if (actual.Text != "红白" || !actual.TextAlignments.SequenceEqual(result.TextAlignments)
             || !colors.Contains(Color.Blue.ToArgb()) || !colors.Contains(Color.Black.ToArgb()))
             throw new Exception("Animated/theme backing refresh lost semantic alignments or kept old source-span colors.");

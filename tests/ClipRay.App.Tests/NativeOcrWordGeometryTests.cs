@@ -1,5 +1,7 @@
 using ClipRay.App.Ocr;
 using ClipRay.Core.Geometry;
+using ClipRay.App.LiveTranslation;
+using ClipRay.App.Translation;
 using RapidOcrNet;
 using SkiaSharp;
 
@@ -13,6 +15,8 @@ internal static class NativeOcrWordGeometryTests
         BlankColumnsCanRecoverBoundariesWithoutInventingText();
         InvalidAlignmentKeepsOnlyTheCompleteLine();
         MultiscriptGeometryKeepsEveryCharacter();
+        PixelFieldRepairPreservesPrimaryAndRejectsUnprovenSplits();
+        RepairedFieldGeometryOwnsOnlyItsConnectedAntialiasEdge();
     }
 
     private static readonly OcrWordEvidence Evidence = new("rapidocr-common-script", "synthetic-recognizer", "latin", .9, "synthetic-sha");
@@ -114,6 +118,94 @@ internal static class NativeOcrWordGeometryTests
 
     private static TextLine Line(string text, int[] columns) => new()
     { Chars = text.Select(character => character.ToString()).ToArray(), CharScores = Enumerable.Repeat(.9f, text.Length).ToArray(), CharCols = columns, ColCount = 32 };
+
+    private static void PixelFieldRepairPreservesPrimaryAndRejectsUnprovenSplits()
+    {
+        OcrNativeWhitespaceRepair? Repair(bool distinctColor, bool separated, string primary = "Model3-5")
+        {
+            using var image = new System.Drawing.Bitmap(180, 48);
+            using (var graphics = System.Drawing.Graphics.FromImage(image))
+            using (var label = new System.Drawing.Font("Segoe UI", 20, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Pixel))
+            using (var record = new System.Drawing.Font("Segoe UI", 16, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Pixel))
+            using (var brush = new System.Drawing.SolidBrush(distinctColor ? System.Drawing.Color.FromArgb(120,120,120) : System.Drawing.Color.Black))
+            {
+                graphics.Clear(System.Drawing.Color.White);
+                graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                graphics.DrawString("Model", label, System.Drawing.Brushes.Black, 20, 14, System.Drawing.StringFormat.GenericTypographic);
+                graphics.DrawString("3-5", record, brush, separated ? 120 : 76, 16, System.Drawing.StringFormat.GenericTypographic);
+            }
+            using var pixels = OcrBitmapPixels.Copy(image, default);
+            var native = new TextLine { Chars = "Model3-5".Select(c => c.ToString()).ToArray(),
+                CharCols = separated ? [28,43,54,64,70,125,135,145] : [28,43,54,64,70,81,91,101],
+                CharScores = Enumerable.Repeat(.9f, 8).ToArray(), ColCount = 180 };
+            return OcrNativeFieldWhitespace.TryCreate(pixels, new(0,0,180,48), primary, native, Evidence);
+        }
+        var repair = Repair(true, true);
+        Check(repair is not null && repair.Text == "Model 3-5" && repair.Words.Select(w => w.Text).SequenceEqual(["Model", "3-5"]),
+            "Independent painted fields with native character evidence did not recover their separator.");
+        Check(Repair(false, true) is null && Repair(true, false) is null,
+            "A uniform technical token or a merely colored adjacent suffix was split without field evidence.");
+        Check(Repair(true, true, "Model3-5.txt") is null && Repair(true, true, "http://Model3-5") is null,
+            "Whitespace recovery changed a filename or URL literal.");
+        var original = new OcrWord("Model3-5", new(0,0,180,48), Evidence) { IsDetectedLine = true,
+            RecognitionWords = [new("Model3-5", new(17,0,140,48), Evidence)], NativeWhitespaceRepair = repair };
+        var block = OcrBlockGrouping.GroupWords([original]).Single();
+        Check(block.Text == "Model 3-5" && block.Words.Count == 2
+            && block.PrimaryRecognitionText == "Model3-5" && block.PrimaryRecognitionWords[0].Text == "Model3-5"
+            && block.WhitespaceRepair == "primary-ctc-pixel-field-boundary",
+            "Whitespace projection lost the original model text or did not carry its provenance and words.");
+        var region = new VisualTextRegion("field", block.Text, [block], block.Bounds, VisualTextRole.Body, VisualStructureConfidence.High)
+            { OriginalOcrWords = [original], SourceSlots = [new("slot", block, block.Bounds, false)] };
+        var frame = new LiveTranslationFrame("Machine", "ok", []) { SourceRegions = [region] };
+        var nextRow = LiveTranslationFrameCoordinates.Offset(frame,0,60).SourceRegions[0].Lines[0];
+        var fieldRows = VisualTextRegionBuilder.Build([block,nextRow]);
+        Check(fieldRows.Count == 2 && fieldRows.All(row => row.Lines.Count == 1),
+            "Independently painted record rows were merged into one translated paragraph.");
+        foreach (var shifted in new[] { LiveTranslationFrameCoordinates.Offset(frame,13,27), LiveTranslationFrameCoordinates.Translate(frame,13,27) })
+        {
+            var shiftedRepair = shifted.SourceRegions[0].Lines[0].PrimaryRecognitionWords[0].NativeWhitespaceRepair!;
+            Check(shiftedRepair.Words[0].Bounds == repair!.Words[0].Bounds with {
+                X = repair.Words[0].Bounds.X + 13, Y = repair.Words[0].Bounds.Y + 27 },
+                "A regional or scroll transform left native whitespace evidence in old coordinates.");
+        }
+        Console.WriteLine("NATIVE_FIELD_WHITESPACE_TESTS_PASSED");
+    }
+    private static void RepairedFieldGeometryOwnsOnlyItsConnectedAntialiasEdge()
+    {
+        using var source = new System.Drawing.Bitmap(190,48);
+        using (var graphics = System.Drawing.Graphics.FromImage(source))
+        using (var label = new System.Drawing.Font("Segoe UI",20,System.Drawing.FontStyle.Regular,System.Drawing.GraphicsUnit.Pixel))
+        using (var record = new System.Drawing.Font("Segoe UI",16,System.Drawing.FontStyle.Regular,System.Drawing.GraphicsUnit.Pixel))
+        using (var gray = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(120,120,120)))
+        {
+            graphics.Clear(System.Drawing.Color.White);
+            graphics.FillRectangle(System.Drawing.Brushes.Blue,0,10,18,28);
+            graphics.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            graphics.DrawString("Model",label,System.Drawing.Brushes.Black,28,14,System.Drawing.StringFormat.GenericTypographic);
+            graphics.DrawString("3-5",record,gray,120,16,System.Drawing.StringFormat.GenericTypographic);
+        }
+        var lastX=0; var lastY=0;
+        for(var y=0;y<source.Height;y++)
+        for(var x=120;x<source.Width;x++)
+        {
+            var pixel=source.GetPixel(x,y);
+            if(Math.Sqrt(Math.Pow(pixel.R-255,2)+Math.Pow(pixel.G-255,2)+Math.Pow(pixel.B-255,2))<30 || x<lastX) continue;
+            lastX=x;lastY=y;
+        }
+        var core=source.GetPixel(lastX,lastY);
+        var weak=System.Drawing.Color.FromArgb(255+(int)Math.Round((core.R-255)*.04),
+            255+(int)Math.Round((core.G-255)*.04),255+(int)Math.Round((core.B-255)*.04));
+        source.SetPixel(lastX+1,lastY,weak);
+        source.SetPixel(180,lastY,System.Drawing.Color.FromArgb(249,249,249));
+        var bounds=new PixelRect(0,0,190,48);
+        var words=new OcrWord[]{new("Model",new(28,0,60,48),Evidence),new("3-5",new(120,0,40,48),Evidence)};
+        var block=new OcrTextBlock("Model 3-5",bounds,words) {
+            WhitespaceRepair=OcrNativeWhitespaceRepair.FieldBoundaryEvidence };
+        var refined=TextSlotGeometry.Refine(source,block,[block]);
+        Check(refined.Bounds.Left>=18 && refined.Bounds.Right>lastX+1 && refined.Bounds.Right<180,
+            "Derived field bounds dropped their connected antialias tail or absorbed a detached faint graphic.");
+    }
+
     private static WordBox Native(string text, int left, int top, int width, int height, float score) =>
         new() { Text = text, BoxPoints = Points(left, top, width, height), Score = score };
     private static SKPointI[] Points(int left, int top, int width, int height) =>

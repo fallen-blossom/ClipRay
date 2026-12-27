@@ -67,8 +67,12 @@ internal sealed class NativeRecordingEncoderBackend : IRecordingEncoderBackend
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (Interlocked.Exchange(ref _started, 1) != 0) throw new InvalidOperationException("Media Foundation recorder already started.");
-        Directory.CreateDirectory(Path.GetDirectoryName(_paths.PartialPath)!);
-        using (new FileStream(_paths.PartialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        var folder = Path.GetDirectoryName(_paths.PartialPath)!;
+        using (ClipRay.App.Cleanup.CompletedOutputStore.EnterDirectory(folder))
+        {
+            Directory.CreateDirectory(folder);
+            using var partial = new FileStream(_paths.PartialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        }
         RecordingStartupGuard.Execute(RecordingStartupStage.MediaFoundation, () => MediaFactory.MFStartup());
         _mediaFoundationStarted = true;
         string? gpuFallbackReason = null;

@@ -202,11 +202,32 @@ internal static class MediaClipboardRecoveryTests
         File.SetLastWriteTimeUtc(longPath, DateTime.UtcNow.AddMinutes(-1));
         File.SetLastWriteTimeUtc(paths.FinalPath, DateTime.UtcNow);
 
-        var service = new RecentCaptureService(settings);
+        var reads = new List<string>();
+        var service = new RecentCaptureService(settings) { CheckingMedia = item => reads.Add(item.Path) };
         var items = service.GetRecent();
         Check(items.Count == 4, "History included unrelated, broken or partial media, or lost valid output");
         Check(items.Any(x => x.Kind == RecentCaptureKind.LongCapture && x.Path == longPath), "Long capture was not recovered");
         Check(items[0].Path == paths.FinalPath, "Results were not sorted newest first");
+        var first = SavedCaptureTarget.FromRecent(items[0]);
+        string? pathText = null;
+        Check(first.CopyPath(text => pathText = text) == TextCopyResult.Copied && pathText == paths.FinalPath,
+            "A validated MP4 must be available as plain path text.");
+        reads.Clear();
+        var second = service.GetRecent();
+        Check(second.SequenceEqual(items) && !second.Any(item => reads.Contains(item.Path)), "Unchanged media was decoded again.");
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        try
+        {
+            service.GetRecent(20, cancellation.Token);
+            throw new Exception("Closed menu continued loading.");
+        }
+        catch (OperationCanceledException) { }
+        File.SetLastWriteTimeUtc(paths.FinalPath, DateTime.UtcNow.AddSeconds(2));
+        Check(first.CopyPath(_ => throw new Exception("Changed file copied")) == TextCopyResult.Failed,
+            "A stale MP4 path was accepted.");
+        reads.Clear();
+        Check(service.GetRecent()[0].Path == paths.FinalPath && reads.Contains(paths.FinalPath), "Changed video reused a stale validation.");
         Check(service.GetRecent(1).Single().Path == paths.FinalPath, "Bounded recent query failed");
         Check(new RecentCaptureService(settings).GetRecent().Select(x => x.Path).SequenceEqual(items.Select(x => x.Path)), "New service did not recover disk outputs");
         var video = items.Single(x => x.Kind == RecentCaptureKind.Recording);

@@ -69,20 +69,7 @@ public static class EditRenderer
     {
         var selection = outputBounds ?? layer.Selection;
         foreach (var operation in layer.Operations)
-        {
-            switch (operation)
-            {
-                case PenEditOperation pen:
-                    DrawPenStroke(output, pen.Stroke, selection);
-                    break;
-                case MosaicEditOperation mosaic:
-                    DrawMosaicStroke(mosaicSource, output, mosaic.Stroke, selection);
-                    break;
-                case AnnotationEditOperation annotation:
-                    DrawAnnotation(output, annotation.Annotation, selection);
-                    break;
-            }
-        }
+            DrawOperation(mosaicSource, output, operation, selection);
 
         if (activeMosaic is not null)
         {
@@ -92,9 +79,18 @@ public static class EditRenderer
 
     internal static void DrawOperation(Bitmap source, Bitmap output, EditOperation operation, PixelRect selection)
     {
-        if(operation is PenEditOperation pen) DrawPenStroke(output,pen.Stroke,selection);
-        else if(operation is MosaicEditOperation mosaic) DrawMosaicStroke(source,output,mosaic.Stroke,selection);
-        else if(operation is AnnotationEditOperation annotation) DrawAnnotation(output,annotation.Annotation,selection);
+        switch (operation)
+        {
+            case PenEditOperation pen:
+                DrawPenStroke(output, pen.Stroke, selection);
+                break;
+            case MosaicEditOperation mosaic:
+                DrawMosaicStroke(source, output, mosaic.Stroke, selection);
+                break;
+            case AnnotationEditOperation annotation:
+                DrawAnnotation(output, annotation.Annotation, selection);
+                break;
+        }
     }
 
     private static void DrawAnnotation(Bitmap output, Annotation annotation, PixelRect selection)

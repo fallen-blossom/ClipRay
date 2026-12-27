@@ -10,6 +10,8 @@ public sealed record BackgroundRepairResult(
 
 public static class MaskedBackgroundRepair
 {
+    private const int SearchDistance = 12;
+
     public static BackgroundRepairResult Repair(Bitmap source, TextMaskResult mask)
     {
         ArgumentNullException.ThrowIfNull(source);
@@ -19,7 +21,13 @@ public static class MaskedBackgroundRepair
             return new BackgroundRepairResult(null, InPlaceBackgroundMode.ComplexBacking, VisualSafetyConfidence.Low);
         }
 
-        var samples = ReadBackingSamples(source, mask).ToArray();
+        var bounds = mask.Bounds;
+        var pixels = new RepairPixels(source, Rectangle.FromLTRB(
+            Math.Max(0, (int)bounds.Left - SearchDistance),
+            Math.Max(0, (int)bounds.Top - SearchDistance),
+            Math.Min(source.Width, (int)bounds.Right + SearchDistance),
+            Math.Min(source.Height, (int)bounds.Bottom + SearchDistance)));
+        var samples = ReadBackingSamples(pixels, mask).ToArray();
         if (samples.Length < 8)
         {
             return new BackgroundRepairResult(null, InPlaceBackgroundMode.ComplexBacking, VisualSafetyConfidence.Low);
@@ -27,31 +35,31 @@ public static class MaskedBackgroundRepair
 
         var dominant = Dominant(samples);
         var dominantRatio = samples.Count(color => Distance(color, dominant) <= 30) / (double)samples.Length;
-        var smoothness = NeighborDifference(source, mask);
         var flat = dominantRatio >= 0.65;
-        if (!flat && smoothness > 36)
+        if (!flat && NeighborDifference(pixels, mask) > 36)
         {
             return new BackgroundRepairResult(null, InPlaceBackgroundMode.ComplexBacking, VisualSafetyConfidence.Low);
         }
 
-        var bounds = mask.Bounds;
         var width = (int)bounds.Width;
         var height = (int)bounds.Height;
         using var patch = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        var patchPixels = new int[checked(width * height)];
         for (var localY = 0; localY < height; localY++)
         for (var localX = 0; localX < width; localX++)
         {
             var x = (int)bounds.Left + localX;
             var y = (int)bounds.Top + localY;
-            if (mask.Mask.GetPixel(x, y).A == 0)
+            var index = localY * width + localX;
+            if (!mask.Covers(x, y))
             {
-                patch.SetPixel(localX, localY, Color.Transparent);
+                patchPixels[index] = Color.Transparent.ToArgb();
                 continue;
             }
-
-            var repaired = flat ? dominant : InterpolateBacking(source, mask.Mask, x, y, dominant);
-            patch.SetPixel(localX, localY, Color.FromArgb(255, repaired.R, repaired.G, repaired.B));
+            var repaired = flat ? dominant : InterpolateBacking(pixels, mask, x, y, dominant);
+            patchPixels[index] = repaired.ToArgb() | unchecked((int)0xff000000);
         }
+        BitmapPixelRegion.WriteArgb(patch, new Rectangle(0, 0, width, height), patchPixels);
 
         using var stream = new MemoryStream();
         patch.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
@@ -61,43 +69,51 @@ public static class MaskedBackgroundRepair
             VisualSafetyConfidence.High);
     }
 
-    private static IEnumerable<Color> ReadBackingSamples(Bitmap source, TextMaskResult mask)
+    private sealed class RepairPixels(Bitmap source, Rectangle area)
+    {
+        private readonly int[] _argb = BitmapPixelRegion.ReadArgb(source, area);
+        internal readonly Size Size = source.Size;
+
+        internal Color At(int x, int y) => Color.FromArgb(_argb[(y - area.Top) * area.Width + x - area.Left]);
+    }
+
+    private static IEnumerable<Color> ReadBackingSamples(RepairPixels source, TextMaskResult mask)
     {
         var left = Math.Max(0, (int)mask.Bounds.Left - 3);
         var top = Math.Max(0, (int)mask.Bounds.Top - 3);
-        var right = Math.Min(source.Width, (int)mask.Bounds.Right + 3);
-        var bottom = Math.Min(source.Height, (int)mask.Bounds.Bottom + 3);
+        var right = Math.Min(source.Size.Width, (int)mask.Bounds.Right + 3);
+        var bottom = Math.Min(source.Size.Height, (int)mask.Bounds.Bottom + 3);
         for (var y = top; y < bottom; y++)
         for (var x = left; x < right; x++)
         {
-            if (mask.Mask.GetPixel(x, y).A == 0) yield return source.GetPixel(x, y);
+            if (!mask.Covers(x, y)) yield return source.At(x, y);
         }
     }
 
-    private static double NeighborDifference(Bitmap source, TextMaskResult mask)
+    private static double NeighborDifference(RepairPixels source, TextMaskResult mask)
     {
         var differences = new List<double>();
         var left = Math.Max(0, (int)mask.Bounds.Left - 3);
         var top = Math.Max(0, (int)mask.Bounds.Top - 3);
-        var right = Math.Min(source.Width - 1, (int)mask.Bounds.Right + 2);
-        var bottom = Math.Min(source.Height - 1, (int)mask.Bounds.Bottom + 2);
+        var right = Math.Min(source.Size.Width - 1, (int)mask.Bounds.Right + 2);
+        var bottom = Math.Min(source.Size.Height - 1, (int)mask.Bounds.Bottom + 2);
         for (var y = top; y < bottom; y += 2)
         for (var x = left; x < right; x += 2)
         {
-            if (mask.Mask.GetPixel(x, y).A != 0) continue;
-            if (mask.Mask.GetPixel(x + 1, y).A == 0)
+            if (mask.Covers(x, y)) continue;
+            if (!mask.Covers(x + 1, y))
             {
-                differences.Add(Distance(source.GetPixel(x, y), source.GetPixel(x + 1, y)));
+                differences.Add(Distance(source.At(x, y), source.At(x + 1, y)));
             }
-            if (mask.Mask.GetPixel(x, y + 1).A == 0)
+            if (!mask.Covers(x, y + 1))
             {
-                differences.Add(Distance(source.GetPixel(x, y), source.GetPixel(x, y + 1)));
+                differences.Add(Distance(source.At(x, y), source.At(x, y + 1)));
             }
         }
         return differences.Count == 0 ? double.PositiveInfinity : differences.Average();
     }
 
-    private static Color InterpolateBacking(Bitmap source, Bitmap mask, int x, int y, Color fallback)
+    private static Color InterpolateBacking(RepairPixels source, TextMaskResult mask, int x, int y, Color fallback)
     {
         var left = Find(source, mask, x, y, -1, 0);
         var right = Find(source, mask, x, y, 1, 0);
@@ -118,21 +134,21 @@ public static class MaskedBackgroundRepair
     }
 
     private static (Color? Color, int Distance) Find(
-        Bitmap source,
-        Bitmap mask,
+        RepairPixels source,
+        TextMaskResult mask,
         int x,
         int y,
         int dx,
         int dy)
     {
-        for (var distance = 1; distance <= 12; distance++)
+        for (var distance = 1; distance <= SearchDistance; distance++)
         {
             var sampleX = x + dx * distance;
             var sampleY = y + dy * distance;
-            if (sampleX < 0 || sampleX >= source.Width || sampleY < 0 || sampleY >= source.Height) break;
-            if (mask.GetPixel(sampleX, sampleY).A == 0)
+            if (sampleX < 0 || sampleX >= source.Size.Width || sampleY < 0 || sampleY >= source.Size.Height) break;
+            if (!mask.Covers(sampleX, sampleY))
             {
-                return (source.GetPixel(sampleX, sampleY), distance);
+                return (source.At(sampleX, sampleY), distance);
             }
         }
         return (null, 0);

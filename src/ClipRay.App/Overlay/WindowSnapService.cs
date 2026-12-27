@@ -41,8 +41,12 @@ public readonly record struct WindowSnapCandidate(
     bool IsToolWindow,
     string WindowClass);
 
-public sealed class WindowSnapService
+public sealed class WindowSnapService : IWindowCandidateSource
 {
+    // The editor must see the z-order at the instant the desktop was frozen,
+    // not the topmost preview that was placed over it afterwards.
+    IEnumerable<WindowSnapCandidate> IWindowCandidateSource.Enumerate() => _windowCandidates;
+
     private readonly PixelRect _frozenMonitorBounds;
     private readonly IReadOnlyList<WindowSnapCandidate> _windowCandidates;
     private readonly IUiElementCandidateSource _uiElementSource;
@@ -58,30 +62,57 @@ public sealed class WindowSnapService
     }
 
     public PixelRect? TryGetCandidate(Point point, IntPtr overlayHwnd)
-        => TryGetWindowCandidate(point, overlayHwnd)?.Bounds
-            ?? (Contains(_frozenMonitorBounds, point) ? _frozenMonitorBounds : null);
+        => HitTest(point, overlayHwnd)?.Bounds;
+
+    internal WindowCandidateMatch? HitTest(Point point, IntPtr overlayHwnd) =>
+        TryGetWindowCandidate(point, overlayHwnd)
+            ?? (Contains(_frozenMonitorBounds, point) ? new WindowCandidateMatch(0, _frozenMonitorBounds) : null);
 
     public IReadOnlyList<PixelRect> GetCandidates(Point point, IntPtr overlayHwnd, SnapDetectionMode mode)
     {
-        var window = TryGetWindowCandidate(point, overlayHwnd);
-        var elements = _uiElementSource.GetHierarchy(point, window?.Handle ?? IntPtr.Zero)
-            .Where(candidate => IsFinite(candidate)
-                && !candidate.IsEmpty
-                && Contains(candidate, point))
-            .Select(candidate => Intersect(candidate, _frozenMonitorBounds))
-            .Where(candidate => !candidate.IsEmpty && Contains(candidate, point));
-        var windows = window is { } windowValue ? new[] { windowValue.Bounds } : [];
-        var ordered = mode == SnapDetectionMode.ElementFirst
-            ? elements.Concat(windows)
-            : windows.Concat(elements);
-        var candidates = ordered.Distinct().ToArray();
-        return candidates.Length > 0 || !Contains(_frozenMonitorBounds, point)
-            ? candidates
-            : [_frozenMonitorBounds];
+        if (HitTest(point, overlayHwnd) is not { } window) return [];
+        if (window.Handle == 0) return [window.Bounds];
+        var elements = _uiElementSource.GetHierarchy(point, window.Handle);
+        return Normalize(elements, window.Bounds, point, mode);
     }
+
+    internal static IReadOnlyList<PixelRect> Normalize(IReadOnlyList<PixelRect> elements, PixelRect window, Point point,
+        SnapDetectionMode mode)
+    {
+        // The hierarchy is deepest first. Keep a strictly nested path, clipping UIA
+        // rectangles (including scrollable controls and invisible DWM margins) to the window.
+        var result = new List<PixelRect>();
+        foreach (var element in elements)
+        {
+            if (!IsFinite(element) || element.IsEmpty || !Contains(element, point)) continue;
+            var bounds = Intersect(element, window);
+            if (bounds.Width < MinimumExtent || bounds.Height < MinimumExtent || !Contains(bounds, point)
+                || NearlySame(bounds, window)) continue;
+            if (result.Count > 0)
+            {
+                var inner = result[^1];
+                if (NearlySame(inner, bounds) || bounds.Left > inner.Left || bounds.Top > inner.Top ||
+                    bounds.Right < inner.Right || bounds.Bottom < inner.Bottom) continue;
+            }
+            result.Add(bounds);
+        }
+        if (mode == SnapDetectionMode.ElementFirst) result.Add(window);
+        else result.Insert(0, window);
+        return result;
+    }
+
+    internal const double MinimumExtent = 8;
+
+    private static bool NearlySame(PixelRect a, PixelRect b) =>
+        Math.Abs(a.Left - b.Left) <= 1 && Math.Abs(a.Top - b.Top) <= 1 &&
+        Math.Abs(a.Right - b.Right) <= 1 && Math.Abs(a.Bottom - b.Bottom) <= 1;
 
     internal Task<IReadOnlyList<PixelRect>> GetCandidatesAsync(Point point,IntPtr overlayHwnd,SnapDetectionMode mode,
         UiQueryScheduler scheduler,TimeSpan budget,CancellationToken token) => scheduler.QueryAsync(() => GetCandidates(point,overlayHwnd,mode),budget,token);
+
+    internal bool CanReuseCandidate(Point previous, Point latest, IntPtr overlayHwnd, PixelRect candidate) =>
+        Contains(candidate, latest) && TryGetWindowCandidate(previous, overlayHwnd)?.Handle
+            == TryGetWindowCandidate(latest, overlayHwnd)?.Handle;
 
     private WindowCandidateMatch? TryGetWindowCandidate(Point point, IntPtr overlayHwnd)
     {
@@ -93,7 +124,7 @@ public sealed class WindowSnapService
             }
 
             var bounded = Intersect(candidate.Bounds, _frozenMonitorBounds);
-            if (!bounded.IsEmpty && Contains(bounded, point))
+            if (bounded.Width >= MinimumExtent && bounded.Height >= MinimumExtent && Contains(bounded, point))
             {
                 return new WindowCandidateMatch(candidate.Handle, bounded);
             }
@@ -101,7 +132,7 @@ public sealed class WindowSnapService
         return null;
     }
 
-    private readonly record struct WindowCandidateMatch(IntPtr Handle, PixelRect Bounds);
+    internal readonly record struct WindowCandidateMatch(IntPtr Handle, PixelRect Bounds);
 
     public static bool HasMaterialDrag(PixelPoint start, PixelPoint current, double threshold) =>
         Math.Max(Math.Abs(current.X - start.X), Math.Abs(current.Y - start.Y)) >= threshold;
@@ -117,8 +148,8 @@ public sealed class WindowSnapService
     private static bool IsTaskbar(string windowClass) =>
         windowClass is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
 
-    private static bool Contains(PixelRect rect, Point point) =>
-        point.X >= rect.Left && point.X <= rect.Right && point.Y >= rect.Top && point.Y <= rect.Bottom;
+    internal static bool Contains(PixelRect rect, Point point) =>
+        point.X >= rect.Left && point.X < rect.Right && point.Y >= rect.Top && point.Y < rect.Bottom;
 
     private static bool IsFinite(PixelRect rect) =>
         double.IsFinite(rect.X)
@@ -147,7 +178,9 @@ public sealed class WindowSnapService
             var candidates = new List<WindowSnapCandidate>();
             EnumWindows((handle, _) =>
             {
-                if (!TryGetExtendedFrameBounds(handle, out var bounds))
+                // Hidden and minimized windows can never be snap targets.
+                // Reject them before the cross-process DWM queries.
+                if (!IsWindowVisible(handle) || IsIconic(handle) || !TryGetExtendedFrameBounds(handle, out var bounds))
                 {
                     return true;
                 }
@@ -160,8 +193,8 @@ public sealed class WindowSnapService
                     handle,
                     bounds,
                     processId == Environment.ProcessId,
-                    IsWindowVisible(handle),
-                    IsIconic(handle),
+                    true,
+                    false,
                     cloaked != 0,
                     (exStyle & WsExToolWindow) != 0,
                     windowClass));

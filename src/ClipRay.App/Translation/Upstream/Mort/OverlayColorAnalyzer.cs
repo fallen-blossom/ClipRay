@@ -33,7 +33,8 @@ namespace ClipRay.App.Translation.Upstream.Mort
             int width,
             int height,
             Rectangle sourceRect,
-            IReadOnlyList<Rectangle> wordRects)
+            IReadOnlyList<Rectangle> wordRects,
+            bool includeForeground = true)
         {
             Rectangle imageRect = new Rectangle(0, 0, Math.Max(0, width), Math.Max(0, height));
             sourceRect = Rectangle.Intersect(sourceRect, imageRect);
@@ -42,7 +43,6 @@ namespace ClipRay.App.Translation.Upstream.Mort
                 return new OverlayColorAnalysis(false, Color.Empty, Color.Empty, true, 0, 0);
             }
 
-            var candidates = new Dictionary<int, ForegroundCluster>();
             var sampleRects = wordRects?
                 .Select(rect => Rectangle.Intersect(rect, imageRect))
                 .Where(rect => rect.Width > 0 && rect.Height > 0)
@@ -84,6 +84,12 @@ namespace ClipRay.App.Translation.Upstream.Mort
                 return new OverlayColorAnalysis(false, Color.Empty, Color.Empty, true, 0, 0);
             }
 
+            if(!includeForeground)
+            {
+                return new OverlayColorAnalysis(true, Color.Empty, background, false, 0, 0);
+            }
+
+            var candidates = new Dictionary<int, ForegroundCluster>();
             for(int wordIndex = 0; wordIndex < sampleRects.Count; wordIndex++)
             {
                 Rectangle wordRect = sampleRects[wordIndex];

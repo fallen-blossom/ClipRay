@@ -5,12 +5,14 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using ClipRay.App.Capture;
 using ClipRay.App.Editing;
 using ClipRay.App.Ocr;
 using ClipRay.App.Overlay;
 using ClipRay.App.Translation;
 using ClipRay.Core.Geometry;
+using Button = System.Windows.Controls.Button;
 using Color = System.Drawing.Color;
 using FontFamily = System.Windows.Media.FontFamily;
 using Image = System.Windows.Controls.Image;
@@ -22,9 +24,11 @@ using TextBox = System.Windows.Controls.TextBox;
 
 internal static class BackgroundTask2Tests
 {
-    // Explicit managed/offscreen cases: no Show, input dispatch, screen capture, clipboard or providers.
+    // Managed/offscreen cases: no Show, OS input, screen capture, clipboard or providers.
     internal static (string Name, Action Run)[] CreateCases() => new (string Name, Action Run)[]
         {
+            ("region-preparation", PrepareRegionCapture),
+            ("region-frozen-frame", FrozenFrameOwnership),
             ("edited-translation", () => EditedPixelsReachCapture(extract: false)),
             ("edited-extraction", () => EditedPixelsReachCapture(extract: true)),
             ("padding", PaddingKeepsRetainedMasks),
@@ -53,7 +57,8 @@ internal static class BackgroundTask2Tests
             ("undo-state", () => HistoryHandlerInvalidatesOldResults(redo: false)),
             ("redo-state", () => HistoryHandlerInvalidatesOldResults(redo: true)),
             ("late-results", LateResultsCannotPublish),
-            ("route-state", RouteChangeInvalidatesOldResults),
+            ("route-state", RouteChangeKeepsDisplayedResultAndCancelsAttempt),
+            ("translation-stop-retry", TranslationStopAndRetryKeepCurrentCapture),
             ("request-cancel", ReplacementAndFoldCancelActualRequests),
             ("textbox-undo", TextBoxUndoKeepsCanvasHistory),
             ("canvas-undo", CanvasUndoRemainsAvailable),
@@ -84,6 +89,78 @@ internal static class BackgroundTask2Tests
         }
         Console.WriteLine($"TASK_2_BACKGROUND {tests.Length - failures}/{tests.Length} passed");
         return failures == 0 ? 0 : 1;
+    }
+
+    internal static void VerifyMomentaryCtrlSnap()
+    {
+        EnsureResources();
+        using var fixture = new Fixture(default);
+        foreach (var ctrl in new[] { Key.LeftCtrl, Key.RightCtrl })
+        foreach (var down in new[] { true, false })
+        {
+            fixture.Overlay.ReadModifiers = () => down ? ModifierKeys.Control : ModifierKeys.None;
+            var key = new KeyEventArgs(Keyboard.PrimaryDevice, new SyntheticPresentationSource(), 0, ctrl)
+            {
+                RoutedEvent = down ? Keyboard.PreviewKeyDownEvent : Keyboard.PreviewKeyUpEvent,
+            };
+            fixture.Overlay.RaiseEvent(key);
+            Require(key.Handled && Field<SnapDetectionMode>(fixture.Overlay, "_snapDetectionMode") ==
+                (down ? SnapDetectionMode.ElementFirst : SnapDetectionMode.WindowFirst), "Ctrl did not change snap mode.");
+        }
+    }
+
+    private static void PrepareRegionCapture()
+    {
+        var app = System.Windows.Application.Current;
+        var previous = app.MainWindow;
+        var count = app.Windows.Count;
+        SelectionOverlayWindow.PrepareResources(new ClipRay.App.Settings.AppSettings());
+        Require(app.Windows.Count == count && ReferenceEquals(previous, app.MainWindow),
+            "Idle preparation left a window behind.");
+        var bitmap = new Bitmap(23, 17, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        bitmap.SetPixel(3, 7, Color.MediumPurple);
+        var overlay = new SelectionOverlayWindow(new CapturedFrame(bitmap, new Rectangle(-23, -17, 23, 17)),
+            clipboardTextSink: new ForbiddenClipboard(), windowCandidateSource: new EmptyWindows(),
+            uiElementCandidateSource: new EmptyElements());
+        try
+        {
+            var source = (BitmapSource)((Image)overlay.FindName("FrozenImage")).Source;
+            Require(!overlay.IsVisible && new System.Windows.Interop.WindowInteropHelper(overlay).Handle == IntPtr.Zero,
+                "The constructor displayed the overlay.");
+            Require(source.IsFrozen && source.Format == PixelFormats.Pbgra32 && source.PixelWidth == 23 && source.PixelHeight == 17,
+                "Real selection did not use the direct frame or retained the placeholder.");
+            var pixels = new int[23 * 17];
+            source.CopyPixels(pixels, 23 * 4, 0);
+            Require(pixels[7 * 23 + 3] == Color.MediumPurple.ToArgb(), "Frozen image no longer lines up with the pointer.");
+        }
+        finally { overlay.Close(); }
+    }
+
+    private static void FrozenFrameOwnership()
+    {
+        foreach (var format in new[] { System.Drawing.Imaging.PixelFormat.Format32bppPArgb,
+                     System.Drawing.Imaging.PixelFormat.Format32bppArgb, System.Drawing.Imaging.PixelFormat.Format24bppRgb })
+        {
+            BitmapSource source;
+            var expected = new int[15];
+            using (var bitmap = new Bitmap(5, 3, format))
+            {
+                bitmap.SetPixel(4, 0, Color.Crimson);
+                bitmap.SetPixel(1, 2, Color.MediumBlue);
+                if (format != System.Drawing.Imaging.PixelFormat.Format24bppRgb)
+                    bitmap.SetPixel(2, 1, Color.FromArgb(128, 255, 0, 255));
+                new FormatConvertedBitmap(BitmapSourceFactory.Create(bitmap), PixelFormats.Pbgra32, null, 0)
+                    .CopyPixels(expected, 20, 0);
+                source = BitmapSourceFactory.CreateFrozenFrame(bitmap);
+                using var graphics = Graphics.FromImage(bitmap);
+                graphics.Clear(Color.Yellow);
+            }
+            var actual = new int[15];
+            BitmapSource normalized = source.Format == PixelFormats.Pbgra32
+                ? source : new FormatConvertedBitmap(source, PixelFormats.Pbgra32, null, 0);
+            normalized.CopyPixels(actual, 20, 0);
+            Require(source.IsFrozen && actual.SequenceEqual(expected), $"Detached {format} snapshot changed bytes.");
+        }
     }
 
     private static void EditedPixelsReachCapture(bool extract)
@@ -222,6 +299,7 @@ internal static class BackgroundTask2Tests
             Bitmap? exported = null;
             fixture.Overlay.CaptureDelivery = bitmap => { exported = new Bitmap(bitmap); return false; };
             Invoke(fixture.Overlay, "ConfirmSelection");
+            fixture.Overlay.Dispatcher.Invoke(static () => { }, DispatcherPriority.ApplicationIdle);
             using (exported)
             {
                 Require(exported is not null, "Production export did not deliver pixels.");
@@ -372,16 +450,122 @@ internal static class BackgroundTask2Tests
         finally { capture?.Dispose(); loaded.SetValue(fixture.Overlay, false); }
     }
 
-    private static void RouteChangeInvalidatesOldResults()
+    private static void RouteChangeKeepsDisplayedResultAndCancelsAttempt()
     {
         using var fixture = new Fixture(new PixelRect(0, 0, 64, 64));
-        var request = SeedOldResult(fixture);
-        Invoke(fixture.Overlay, "SelectTranslationRoute", TranslationRouteKind.DeepSeekFlash);
-        AssertInvalidated(fixture, request);
-        TranslationCapture? capture = null;
-        fixture.Overlay.TranslationRequested += (_, value) => capture = value;
-        Invoke(fixture.Overlay, "RequestTranslation");
-        using (capture) Require(capture?.Route == TranslationRouteKind.DeepSeekFlash && !capture.Token.IsCancellationRequested, "New route was not snapshotted by the next request.");
+        var overlay = fixture.Overlay;
+        SetDisplay(overlay, fixture.Selection);
+        var display = Field<TranslationDisplayState>(overlay, "_translationDisplayState");
+        var captures = new List<TranslationCapture>();
+        overlay.TranslationRequested += (_, value) => captures.Add(value);
+        try
+        {
+            Invoke(overlay, "RequestTranslation");
+            Invoke(overlay, "SelectTranslationRoute", TranslationRouteKind.DeepSeekFlash);
+            Require(captures.Count == 1 && captures[0].Token.IsCancellationRequested, "Route switch left the old attempt active.");
+            Require(ReferenceEquals(display, Field<TranslationDisplayState>(overlay, "_translationDisplayState")),
+                "Route switch cleared the existing translation.");
+            Click(overlay, "TranslationRetryButton");
+            Require(captures.Count == 2 && captures[1].Route == TranslationRouteKind.DeepSeekFlash && !captures[1].Token.IsCancellationRequested,
+                "New route was not snapshotted by the same-capture retry.");
+        }
+        finally { foreach (var capture in captures) capture.Dispose(); }
+    }
+
+    internal static void CompletedStatusSurvivesLateProgress()
+    {
+        using var fixture = new Fixture(new PixelRect(0, 0, 64, 64));
+        var overlay = fixture.Overlay;
+        typeof(FrameworkElement).GetProperty("IsLoadedCache", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(overlay, true);
+        TranslationCapture? request = null;
+        overlay.TranslationRequested += (_, value) => request = value;
+        Invoke(overlay, "RequestTranslation");
+        using var capture = request ?? throw new Exception("Translation was not requested.");
+        var block = new OcrTextBlock("Label", new PixelRect(4, 4, 50, 24), []);
+        var item = new InPlaceLayoutItem(block, "标签", block.Bounds,
+            InPlaceBackgroundMode.FlatSampled, Color.White, Color.Blue);
+        Require(overlay.ShowTranslation(capture.Version, capture.CaptureBounds, [item])
+            && overlay.TryCompleteTranslationAttempt(capture.Version, "Completed", canRetry: false),
+            "The translated layer did not complete.");
+        Require(!overlay.TryShowTranslationStatus(capture.Version, "Late progress")
+            && Find<FrameworkElement>(overlay, "ToolStatus").Visibility == Visibility.Visible
+            && Find<TextBlock>(overlay, "ToolStatusText").Text == "Completed"
+            && Find<Button>(overlay, "ConfirmToolButton").IsEnabled,
+            "Completion was hidden or overwritten by late progress.");
+    }
+
+    private static void TranslationStopAndRetryKeepCurrentCapture()
+    {
+        using var fixture = new Fixture(new PixelRect(0, 0, 64, 64));
+        var overlay = fixture.Overlay;
+        var loaded = typeof(FrameworkElement).GetProperty("IsLoadedCache", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        loaded.SetValue(overlay, true);
+        var captures = new List<TranslationCapture>();
+        overlay.TranslationRequested += (_, value) => captures.Add(value);
+        try
+        {
+            Invoke(overlay, "RequestTranslation");
+            Require(captures.Count == 1, "Initial request did not dispatch.");
+            var first = captures[0];
+            OcrTextBlock[] blocks =
+            [
+                new("source", new PixelRect(4, 4, 20, 10), []),
+                new("other", new PixelRect(4, 20, 20, 10), []),
+                new("remaining", new PixelRect(4, 36, 20, 10), []),
+            ];
+            var regions = blocks.Select((block, index) => new VisualTextRegion(index.ToString(), block.Text,
+                [block], block.Bounds, VisualTextRole.Body, VisualStructureConfidence.High)).ToArray();
+            TranslationResult[] results =
+            [
+                new(true, "已显示", "completed"),
+                new(true, "可阅读", "completed"),
+                new(false, "", "failed"),
+            ];
+            var item = new InPlaceLayoutItem(blocks[0], results[0].Text, blocks[0].Bounds,
+                InPlaceBackgroundMode.FlatSampled, Color.White, Color.Blue, SourceRegion: regions[0]);
+            var outcome = new ApplicationTranslationOutcome(false, TranslationPipelineStage.Translation,
+                "partial", blocks, regions, results, [item]);
+            var checkpoint = new OverlayTranslationCheckpoint("简体中文", outcome);
+            Require(overlay.ShowTranslation(first.Version, first.CaptureBounds, outcome.LayoutItems)
+                && overlay.ShowTranslationFallback(first.Version, outcome)
+                && overlay.TryCompleteTranslationAttempt(first.Version, "Partial", checkpoint: checkpoint, allowLocalFallback: true),
+                "Partial result did not reach the capture overlay.");
+            var display = Field<TranslationDisplayState>(overlay, "_translationDisplayState");
+            var reading = Field<TranslationReadingFallback>(overlay, "_translationReadingFallback");
+
+            Click(overlay, "TranslationRetryButton");
+            Require(captures.Count == 2 && ReferenceEquals(checkpoint, captures[1].Checkpoint),
+                "Retry lost the partial result checkpoint.");
+            var inFlight = captures[1];
+            RequirePixels(first.Bitmap, inFlight.Bitmap, "Retry changed the frozen source pixels.");
+            Require(!Find<Button>(overlay, "ConfirmToolButton").IsEnabled, "Pending translation still allowed capture confirmation.");
+            Click(overlay, "TranslationCancelButton");
+            Require(inFlight.Token.IsCancellationRequested
+                && !overlay.TryShowTranslationStatus(inFlight.Version, "Late progress")
+                && !overlay.TryCompleteTranslationAttempt(inFlight.Version, "Late result"), "Stop allowed a late completion.");
+            Require(Find<Button>(overlay, "ConfirmToolButton").IsEnabled
+                && ReferenceEquals(display, Field<TranslationDisplayState>(overlay, "_translationDisplayState"))
+                && ReferenceEquals(reading, Field<TranslationReadingFallback>(overlay, "_translationReadingFallback")),
+                "Stop lost available output or left capture confirmation disabled.");
+            Click(overlay, "TranslationLocalFallbackButton");
+            Require(captures.Count == 3 && captures[2].Route == TranslationRouteKind.LocalLmt
+                && ReferenceEquals(checkpoint, captures[2].Checkpoint)
+                && Field<TranslationRouteKind>(overlay, "_translationRoute") == first.Route,
+                "One-shot local recovery lost the checkpoint or changed the default route.");
+        }
+        finally
+        {
+            foreach (var capture in captures) capture.Dispose();
+            loaded.SetValue(overlay, false);
+        }
+    }
+
+    private static void Click(SelectionOverlayWindow overlay, string name)
+    {
+        var button = Find<Button>(overlay, name);
+        Require(button.Visibility == Visibility.Visible && button.IsEnabled, $"The {name} button is unavailable.");
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
     }
 
     private static void ReplacementAndFoldCancelActualRequests()
@@ -564,7 +748,8 @@ internal static class BackgroundTask2Tests
     private static void Require(bool condition, string message) { if (!condition) throw new Exception(message); }
     private static void EnsureResources()
     {
-        var application = System.Windows.Application.Current ?? new System.Windows.Application();
+        var application = System.Windows.Application.Current
+            ?? new System.Windows.Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         application.Resources["AppFont"] = new FontFamily("Segoe UI, Microsoft YaHei UI");
     }
     private sealed class Fixture : IDisposable

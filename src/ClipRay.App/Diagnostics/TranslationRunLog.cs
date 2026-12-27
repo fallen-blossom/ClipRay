@@ -5,7 +5,14 @@ public sealed record TranslationStageTiming(
     long OcrMilliseconds,
     long TranslationMilliseconds,
     long LayoutMilliseconds,
-    long TotalMilliseconds);
+    long TotalMilliseconds)
+{
+    public long RecognitionMilliseconds { get; init; }
+    public long GroupingMilliseconds { get; init; }
+    public long BackgroundPreparationMilliseconds { get; init; }
+    public long ProviderMilliseconds { get; init; }
+    public ClipRay.App.Ocr.OcrStageTiming? OcrStages { get; init; }
+}
 
 public sealed record TranslationRunLog(
     string SchemaVersion,
@@ -29,7 +36,11 @@ public sealed record TranslationRunLog(
     int FallbackTranslatedCount,
     TranslationStageTiming Timing,
     string ErrorCategory,
-    string OverlayDecision = "not-attempted")
+    string OverlayDecision = "not-attempted",
+    int FallbackAttemptedCount = 0,
+    int FallbackFailedCount = 0,
+    IReadOnlyDictionary<string, int>? ProviderFailures = null,
+    IReadOnlyDictionary<string, int>? LayoutReasons = null)
 {
     public const string CurrentSchemaVersion = "clipray.translation-run.v2";
 }

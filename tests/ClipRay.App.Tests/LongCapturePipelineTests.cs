@@ -15,10 +15,12 @@ internal static class LongCapturePipelineTests
             NoMovementStopsWithinPollBudget(root);
             SizeLimitKeepsTheAcceptedPartial(root);
             CompletionWithoutExternalCancellationWorks(root);
+            StopAfterSettlingSkipsAnotherCapture(root);
+            MissingFirstFrameLeavesNoRecoverySession(root);
             MidRunEventsAndFailureStageSurvive(root);
             PaceUsesMeasuredDistanceAndKeepsOverlap();
             UnsettledViewportIsRetriedBeforeScrolling(root);
-            Console.WriteLine("PASS 7 long-capture pipeline regressions");
+            Console.WriteLine("PASS 9 long-capture pipeline regressions");
         }
         finally { Directory.Delete(root, true); }
     }
@@ -64,6 +66,39 @@ internal static class LongCapturePipelineTests
         session.PreviewChanged += (_, _) => session.RequestCompletion();
         using var result = session.RunAsync(CancellationToken.None).GetAwaiter().GetResult();
         Require(result.AcceptedFrameCount == 1 && result.StopReason == ScrollCaptureStopReason.CompletedByUser, "Completion required a second cancellation signal.");
+    }
+
+    private static void StopAfterSettlingSkipsAnotherCapture(string root)
+    {
+        foreach (var finish in new[] { true, false })
+        {
+            using var cancellation = new CancellationTokenSource();
+            var capture = new PatternCapture(24, 24, 12);
+            ScrollCaptureSession? active = null;
+            var settler = new Settler(() =>
+            {
+                if (finish) active!.RequestCompletion();
+                else cancellation.Cancel();
+            });
+            using var session = new ScrollCaptureSession(new Rectangle(0, 0, 24, 24), ScrollCaptureMode.Automatic,
+                capture, new Input(), settler, root);
+            active = session;
+            using var result = session.RunAsync(cancellation.Token).GetAwaiter().GetResult();
+            var expected = finish ? ScrollCaptureStopReason.CompletedByUser : ScrollCaptureStopReason.Cancelled;
+            Require(capture.Calls == 1 && result.AcceptedFrameCount == 1 && result.StopReason == expected,
+                "A stop at the settle boundary captured another viewport or lost its stop reason.");
+            using var composite = result.CreateComposite();
+            Require(composite.Height == 24 && composite.GetPixel(4, 9) == PatternCapture.Pixel(4, 9),
+                "The accepted viewport was lost when stopping after a settle.");
+        }
+    }
+
+    private static void MissingFirstFrameLeavesNoRecoverySession(string root)
+    {
+        using var session = Create(root, new PatternCapture(24, 24, 12, maximumCalls: 0), 10);
+        using var result = session.RunAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Require(result.AcceptedFrameCount == 0 && result.StopReason == ScrollCaptureStopReason.CaptureFailure
+            && !Directory.Exists(result.TempSessionDirectory), "A failed initial capture advertised an empty recovery session.");
     }
 
     private static void MidRunEventsAndFailureStageSurvive(string root)
@@ -177,5 +212,12 @@ internal static class LongCapturePipelineTests
         }
     }
     private sealed class Input : IScrollInputService { public Task SendWheelAsync(Point point, int delta, CancellationToken token) => Task.CompletedTask; }
-    private sealed class Settler : IScrollSettler { public Task WaitForSettleAsync(TimeSpan delay, CancellationToken token) => Task.CompletedTask; }
+    private sealed class Settler(Action? settled = null) : IScrollSettler
+    {
+        public Task WaitForSettleAsync(TimeSpan delay, CancellationToken token)
+        {
+            settled?.Invoke();
+            return Task.CompletedTask;
+        }
+    }
 }

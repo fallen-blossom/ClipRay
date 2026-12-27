@@ -73,6 +73,13 @@ public sealed class RecordingPreviewWindow : Window
     }
     private readonly string _interfaceLanguage;
     private readonly string _path;
+    private SavedCaptureTarget? _target;
+    private readonly CancellationTokenSource _locationLifetime = new();
+    private long _actionVersion;
+    internal Func<SavedCaptureTarget, CancellationToken, Task<SavedCaptureLocationResult>> LocateFile { get; set; }
+        = (target, token) => target.LocateAsync(token);
+    internal Task LastLocationOperation { get; private set; } = Task.CompletedTask;
+    internal Action<string>? PublishPath { get; set; }
     private readonly MediaElement _media;
     private readonly IRecordingPreviewPlayback _playback;
     private readonly Slider _seek;
@@ -138,7 +145,11 @@ public sealed class RecordingPreviewWindow : Window
         _pendingSince = DateTime.UtcNow;
         if (!_pending && !File.Exists(_path)) throw new FileNotFoundException("Recording preview file is missing.", _path);
         clipboard ??= new WindowsRecordingFileClipboard();
-        if (!_pending) _duration = RecordingMediaProbe.TryReadDuration(_path) ?? TimeSpan.Zero;
+        if (!_pending)
+        {
+            _target = SavedCaptureTarget.FromFile(_path);
+            _duration = RecordingMediaProbe.TryReadDuration(_path) ?? TimeSpan.Zero;
+        }
 
         Title = T("ClipRay 录屏预览", "ClipRay Recording Preview");
         Width = 820;
@@ -151,7 +162,7 @@ public sealed class RecordingPreviewWindow : Window
 
         _media = new MediaElement
         {
-            Source = _pending ? null : new Uri(_path),
+            Source = _pending || playback is not null ? null : new Uri(_path),
             LoadedBehavior = MediaState.Manual,
             UnloadedBehavior = MediaState.Stop,
             Stretch = Stretch.Uniform,
@@ -223,6 +234,13 @@ public sealed class RecordingPreviewWindow : Window
         var copy = CreateButton(T("复制视频文件", "Copy video file"));
         copy.Click += (_, _) =>
         {
+            if (_pending || _closed || _failed) return;
+            ++_actionVersion;
+            if (_target is not { IsCurrent: true })
+            {
+                _status.Text = FileUnavailable();
+                return;
+            }
             var outcome = RecordingResultDelivery.CopyFileWithOutcome(_path, clipboard);
             _copied |= outcome.Copied;
             _clipboardPersistenceConfirmed = outcome.PersistenceConfirmed;
@@ -231,11 +249,30 @@ public sealed class RecordingPreviewWindow : Window
                 : outcome.Copied ? T("视频文件已复制到剪贴板", "Video file copied to clipboard")
                 : T("未能复制视频文件，成片仍保留；请检查文件后重试。", "Video file was not copied. The saved recording is kept; check the file and retry.");
         };
-        var folder = CreateButton(T("打开所在位置", "Open file location"));
-        folder.Click += (_, _) =>
+        var copyPath = CreateButton(T("复制文件路径", "Copy file path"));
+        copyPath.Name = "CopyRecordingPath";
+        copyPath.Click += (_, _) =>
         {
-            try { Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{_path}\"") { UseShellExecute = true }); }
-            catch { _status.Text = T($"视频仍保留，但文件夹未能打开：{_path}", $"Recording kept, but the folder could not be opened: {_path}"); }
+            if (_pending || _closed || _failed) return;
+            ++_actionVersion;
+            if (_target is not { IsCurrent: true } target)
+            {
+                _status.Text = FileUnavailable();
+                return;
+            }
+            var result = target.CopyPath(PublishPath);
+            _status.Text = result == TextCopyResult.Copied
+                ? T($"视频文件路径已复制：{_path}", $"Video file path copied: {_path}")
+                : T("路径复制失败，请重试。", "Could not copy the path. Try again.");
+        };
+        var folder = CreateButton(T("打开所在位置", "Open file location"));
+        folder.Name = "LocateRecording";
+        folder.Click += async (_, _) =>
+        {
+            if (_pending || _closed || _failed || !LastLocationOperation.IsCompleted) return;
+            folder.IsEnabled = false;
+            try { await (LastLocationOperation = ShowInFolderAsync(++_actionVersion)); }
+            finally { if (!_closed && !_failed) folder.IsEnabled = true; }
         };
         var close = CreateButton(T("关闭", "Close"));
         close.IsDefault = true;
@@ -244,21 +281,24 @@ public sealed class RecordingPreviewWindow : Window
 
         _transportActions = new StackPanel
         {
-            Orientation = System.Windows.Controls.Orientation.Horizontal,
             IsEnabled = !_pending,
             Visibility = _pending ? Visibility.Collapsed : Visibility.Visible,
         };
-        _transportActions.Children.Add(toggle);
-        _transportActions.Children.Add(copy);
-        _transportActions.Children.Add(folder);
-        var controls = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
-        controls.Children.Add(_transportActions);
+        var actions = new WrapPanel { HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+        actions.Children.Add(toggle);
+        actions.Children.Add(copy);
+        actions.Children.Add(copyPath);
+        actions.Children.Add(folder);
+        _transportActions.Children.Add(actions);
+        var controls = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(close, Dock.Right);
+        close.VerticalAlignment = VerticalAlignment.Bottom;
         controls.Children.Add(close);
-        var footer = new Grid { Margin = new Thickness(14, 10, 14, 12) };
-        footer.ColumnDefinitions.Add(new ColumnDefinition());
-        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        controls.Children.Add(_transportActions);
+        var footer = new StackPanel { Margin = new Thickness(14, 8, 14, 12) };
+        _status.Margin = new Thickness(0, 0, 0, 7);
+        _status.SetBinding(ToolTipProperty, new System.Windows.Data.Binding(nameof(TextBlock.Text)) { Source = _status });
         footer.Children.Add(_status);
-        Grid.SetColumn(controls, 1);
         footer.Children.Add(controls);
 
         var transport = new Grid { Margin = new Thickness(14, 10, 14, 0) };
@@ -339,6 +379,7 @@ public sealed class RecordingPreviewWindow : Window
         };
         _media.MediaOpened += (_, _) =>
         {
+            if (_closed || _failed) return;
             LoadCompleted = true;
             MediaOpenedSuccessfully = true;
             _playback.Play();
@@ -346,6 +387,7 @@ public sealed class RecordingPreviewWindow : Window
             _seek.IsEnabled = MediaDuration > TimeSpan.Zero;
             SyncTransport();
             _progress.Start();
+            if (_actionVersion != 0) return;
             _status.Text = _copied && !_clipboardPersistenceConfirmed
                 ? T($"已保存并复制；退出后的剪贴板保留未确认：{Path.GetFileName(_path)}", $"Saved and copied; clipboard persistence after exit is unconfirmed: {Path.GetFileName(_path)}")
                 : _copied ? T($"已保存并复制：{Path.GetFileName(_path)}", $"Saved and copied: {Path.GetFileName(_path)}")
@@ -353,13 +395,20 @@ public sealed class RecordingPreviewWindow : Window
         };
         _media.MediaEnded += (_, _) =>
         {
+            if (_closed || _failed || !_playing) return;
             _playback.Position = TimeSpan.Zero;
             _playback.Play();
             SyncTransport();
         };
         _media.MediaFailed += (_, _) =>
         {
+            if (_closed || _failed) return;
+            _progress.Stop();
+            _playing = false;
+            toggle.IsEnabled = false;
+            _seek.IsEnabled = false;
             LoadCompleted = true;
+            if (_actionVersion != 0) return;
             _status.Text = _copied
                 ? T("系统播放器无法预览；视频文件已保留并复制到剪贴板",
                     "Windows could not preview the recording. The file was kept and copied to the clipboard.")
@@ -371,6 +420,8 @@ public sealed class RecordingPreviewWindow : Window
         Closed += (_, _) =>
         {
             _closed = true;
+            _locationLifetime.Cancel();
+            _locationLifetime.Dispose();
             _progress.Stop();
             _playback.Close();
         };
@@ -387,6 +438,7 @@ public sealed class RecordingPreviewWindow : Window
     {
         if (_closed || !_pending) return;
         _pending = false;
+        _target = SavedCaptureTarget.FromFile(_path);
         _copied |= copied;
         _duration = RecordingMediaProbe.TryReadDuration(_path) ?? TimeSpan.Zero;
         _syncingSeek = true;
@@ -395,7 +447,7 @@ public sealed class RecordingPreviewWindow : Window
         _transportActions.IsEnabled = true;
         _transportActions.Visibility = Visibility.Visible;
         _status.Text = T("正在载入录屏…", "Loading recording…");
-        _media.Source = new Uri(_path);
+        if (_playback is MediaElementRecordingPlayback) _media.Source = new Uri(_path);
         _playback.Play();
         _playing = true;
         _progress.Start();
@@ -407,6 +459,7 @@ public sealed class RecordingPreviewWindow : Window
         if (_closed) return;
         _pending = false;
         _failed = true;
+        _locationLifetime.Cancel();
         _progress.Stop();
         _seek.IsEnabled = false;
         _transportActions.IsEnabled = false;
@@ -416,6 +469,24 @@ public sealed class RecordingPreviewWindow : Window
         _openFailureFolder.IsEnabled = Directory.Exists(_outputDirectory);
         _status.Text = message;
         _status.ToolTip = message;
+    }
+
+    private string FileUnavailable() =>
+        T("视频已移动、更新或不可用。", "The recording has moved, changed, or is unavailable.");
+
+    private async Task ShowInFolderAsync(long version)
+    {
+        var result = _target is { } target ? await LocateFile(target, _locationLifetime.Token)
+            : SavedCaptureLocationResult.FileUnavailable;
+        if (_closed || _failed || version != _actionVersion || result == SavedCaptureLocationResult.Superseded) return;
+        _status.Text = result switch
+        {
+            SavedCaptureLocationResult.Selected => T($"已选中：{Path.GetFileName(_path)}", $"Selected: {Path.GetFileName(_path)}"),
+            SavedCaptureLocationResult.FileUnavailable => FileUnavailable(),
+            SavedCaptureLocationResult.SelectionUnconfirmed =>
+                T("未确认文件已选中，可复制文件路径。", "Selection unconfirmed. Use Copy file path."),
+            _ => T("无法打开文件夹，可复制文件路径。", "Could not open the folder. Use Copy file path.")
+        };
     }
 
     private string T(string chinese, string english) =>
@@ -484,8 +555,8 @@ public sealed class RecordingPreviewWindow : Window
     private static System.Windows.Controls.Button CreateButton(string text) => new()
     {
         Content = text,
-        Margin = new Thickness(8, 0, 0, 0),
-        Padding = new Thickness(12, 7, 12, 7),
+        Margin = new Thickness(6, 3, 0, 0),
+        Padding = new Thickness(7, 7, 7, 7),
         Foreground = MediaBrushes.White,
         Background = new SolidColorBrush(MediaColor.FromRgb(0x20, 0x29, 0x3A)),
         BorderBrush = new SolidColorBrush(MediaColor.FromRgb(0x3A, 0x48, 0x61)),

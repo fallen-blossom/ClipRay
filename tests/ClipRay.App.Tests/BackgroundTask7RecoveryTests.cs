@@ -17,9 +17,9 @@ internal static partial class BackgroundTask6Tests
         var settings=BackgroundTask3LifetimeTests.Field<AppSettings>(app,"_settings");
         var recycle=new BackgroundTask7Tests.Recycle();var cleanup=new CleanupService(recycle:recycle);
         var plan=BackgroundTask7Tests.Plan(settings.LongCaptureDirectory);
-        Check(cleanup.Scan(plan).Single().Path==result.Saved!.Path,"Actual recovery final commit lacked completion receipt.");
-        var outcomes=cleanup.ExecuteCandidates(plan,cleanup.Scan(plan));
-        Check(outcomes.Single().Status=="recycled"&&recycle.Paths.Single()==result.Saved.Path&&File.Exists(Path.Combine(directory,"000.png")),"Recovery output did not reach fake recycle or recovery pieces were touched.");
+        var outcomes=cleanup.Execute(plan);
+        Check(outcomes.RecycledFileCount==1&&outcomes.Items.Single().Status=="recycled"
+            &&recycle.Paths.Single()==Path.GetDirectoryName(result.Saved!.Path)&&File.Exists(Path.Combine(directory,"000.png")),"Recovery output did not reach folder recycle or recovery pieces were touched.");
         Check(Complete(app.RequestManagedShutdownAsync(finalShutdown:()=>{})),"Recovery physical owner did not retire.");
     }
 }

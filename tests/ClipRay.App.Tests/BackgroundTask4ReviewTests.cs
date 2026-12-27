@@ -103,6 +103,50 @@ internal static partial class BackgroundTask4Tests
         }
     }
 
+    private static void SettingsConnectionSupersession()
+    {
+        var previousContext = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+        var pair = Pair();
+        var provider = new HeldSettingsCloud();
+        var window = Window(Settings(TempRoot()), new MemoryStore(), pair.Vault, provider);
+        Task? test = null;
+        Task? save = null;
+        try
+        {
+            var testButton = Control<Button>(window, "TestProviderButton");
+            var saveButton = Control<Button>(window, "SaveCredentialButton");
+            Click(window, "TestProviderButton");
+            test = window.ConnectionOperationTask!;
+            var testToken = provider.Token;
+            Check(provider.Entered && !testButton.IsEnabled, "Test did not enter the pending state.");
+            Click(window, "DeleteCredentialButton");
+            Check(!testToken.IsCancellationRequested && !testButton.IsEnabled, "Cancelling deletion interrupted the existing connection test.");
+
+            Control<PasswordBox>(window, "CredentialValueBox").Password = C;
+            Click(window, "SaveCredentialButton");
+            save = window.ConnectionOperationTask!;
+            var saveToken = provider.Token;
+            Check(testToken.IsCancellationRequested && testButton.IsEnabled && !saveButton.IsEnabled,
+                "Superseding the test left the test button unusable.");
+
+            window.CredentialDeletionConfirmation = (_, _) => true;
+            Click(window, "DeleteCredentialButton");
+            provider.Response.TrySetResult(new(true, "translated", "Connection test succeeded."));
+            PumpUntil(() => test.IsCompleted && save.IsCompleted, 1500);
+            Check(test.IsCompletedSuccessfully && save.IsCompletedSuccessfully && saveToken.IsCancellationRequested
+                && testButton.IsEnabled && saveButton.IsEnabled && pair.Vault.GetForUse("selected-B") is null,
+                "Confirmed deletion left actions disabled or allowed the old verification to recreate the credential.");
+        }
+        finally
+        {
+            provider.Response.TrySetResult(new(true, "translated", "Connection test succeeded."));
+            PumpUntil(() => (test?.IsCompleted ?? true) && (save?.IsCompleted ?? true), 1500);
+            CloseFixture(window);
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+        }
+    }
+
     private static void HotkeyStatusLifecycle()
     {
         var s = Settings(TempRoot()); var app = FakeApp(); Set(app, "_settings", s);

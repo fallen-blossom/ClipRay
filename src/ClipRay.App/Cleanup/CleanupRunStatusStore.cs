@@ -11,6 +11,7 @@ public sealed record CleanupRunStatus(
     int SkippedPathCount,
     int FailedPathCount)
 {
+    public int? RecycledDirectoryCount { get; init; }
     public IReadOnlyList<CleanupPathOutcome> Items { get; init; } = [];
 }
 
@@ -91,6 +92,11 @@ public static class CleanupRunStatusFormatter
             "output-or-receipt-unsafe" => ("文件或凭据路径不安全，已保留", "Unsafe output or receipt path; retained", "attention"),
             "root-unavailable-or-reparse" => ("目录不可用或为重解析点", "Root unavailable or a reparse point", "attention"),
             "directory-reparse" => ("重解析目录，已保留", "Reparse directory; retained", "retained"),
+            "directory-unavailable-or-reparse" => ("日期文件夹不可用或为重解析点", "Dated folder unavailable or a reparse point", "retained"),
+            "directory-busy" => ("日期文件夹正在使用", "Dated folder is busy", "retained"),
+            "contains-output-root" => ("包含保存根目录，已保留", "Contains a configured output root; retained", "retained"),
+            "folder-ownership-unknown" => ("无完成凭据可确认日期目录归属", "No completion receipt proves folder ownership", "retained"),
+            "loose-outputs-retained" => ("根目录散落文件，已保留", "Loose files in the output root; retained", "retained"),
             "candidate-outside-contract" => ("候选文件超出清理范围，已保留", "Candidate outside cleanup contract; retained", "attention"),
             "candidate-changed-before-execution" => ("执行前文件状态变化，已保留", "Candidate changed before execution; retained", "retained"),
             "scan-unavailable" => ("无法扫描目录", "Directory scan failed", "attention"),
@@ -108,6 +114,13 @@ public static class CleanupRunStatusFormatter
         if (status is null) return english ? "Never run" : "从未执行";
         var zone = timeZone ?? TimeZoneInfo.Local;
         var local = TimeZoneInfo.ConvertTime(status.CompletedAtUtc, zone);
+        if (status.RecycledDirectoryCount is { } folders)
+        {
+            var folderOutcome = english
+                ? $"Recycled {folders} folders ({status.DeletedFileCount} media files), retained {status.SkippedPathCount}, errors {status.FailedPathCount}"
+                : $"回收 {folders} 个文件夹（{status.DeletedFileCount} 个成果），保留 {status.SkippedPathCount} 处，失败 {status.FailedPathCount} 处";
+            return $"{local:yyyy-MM-dd HH:mm:ss} · {folderOutcome}";
+        }
         var outcome = english
             ? status.Succeeded
                 ? $"Succeeded; recycled {status.DeletedFileCount}, skipped {status.SkippedPathCount}"

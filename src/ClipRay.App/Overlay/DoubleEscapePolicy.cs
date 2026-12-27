@@ -8,7 +8,7 @@ public enum DoubleEscapeResult
 
 public sealed class DoubleEscapePolicy
 {
-    private static readonly TimeSpan Window = TimeSpan.FromSeconds(1.5);
+    internal static readonly TimeSpan Window = TimeSpan.FromSeconds(1.5);
     private DateTimeOffset? _firstPress;
 
     public DoubleEscapeResult Press(DateTimeOffset timestamp)

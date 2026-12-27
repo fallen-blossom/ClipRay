@@ -1,5 +1,6 @@
 using System.Drawing;
 using ClipRay.App.Ocr;
+using ClipRay.Core.Geometry;
 
 namespace ClipRay.App.Translation;
 
@@ -41,10 +42,19 @@ public sealed record SourceVisualStyle(
     SourceTextAlignment Alignment,
     double RotationDegrees,
     VisualStyleConfidence Confidence,
-    double? EstimatedFontSizePixels = null);
+    double? EstimatedFontSizePixels = null)
+{
+    // First source baseline, relative to the owning OCR line/region's top.
+    // This is typography evidence, not an absolute screen coordinate.
+    public double? BaselineOffsetPixels { get; init; }
+}
 
 public static class SourceVisualStyleEstimator
 {
+    internal static SourceVisualStyle EstimatePhysicalLine(Bitmap source, OcrTextBlock line,
+        IReadOnlyList<OcrTextBlock> siblings, Color backing) => EstimateRegion(source,
+            new VisualTextRegion("observation", line.Text, [line], line.Bounds,
+                VisualTextRole.Body, VisualStructureConfidence.Medium), siblings, backing);
     private const double MinimumInkDistance = 24;
 
     public static SourceVisualStyle EstimateRegion(
@@ -57,18 +67,13 @@ public static class SourceVisualStyleEstimator
         // A multiline region is already the semantic paragraph boundary. Using
         // unrelated buttons and metadata from the surrounding card here can turn
         // a left-aligned paragraph into a centered one.
-        var alignmentPeers = region.Lines.Count > 1 ? region.Lines : siblingBlocks;
-        if (region.Role == VisualTextRole.Body && region.Lines.Count == 1)
-        {
-            var own = region.Bounds;
-            var localLines = siblingBlocks.Where(line => line.Text.Trim().Length >= 12
-                && line.Bounds.Width >= own.Width * .55 && line.Bounds.Width <= own.Width * 1.8
-                && Math.Abs(line.Bounds.Top-own.Top) <= Math.Max(own.Height,line.Bounds.Height)*3
-                && Math.Min(line.Bounds.Right,own.Right)>Math.Max(line.Bounds.Left,own.Left)).ToArray();
-            alignmentPeers = localLines.Length >= 3 ? localLines : region.Lines;
-        }
+        // Alignment belongs to this physical paragraph. Adjacent card labels
+        // and metadata must not vote on the paragraph's anchor.
+        var alignmentPeers = region.Lines;
         var styles = region.Lines
-            .Select(line => Estimate(source, line, alignmentPeers, backing))
+            // Alignment peers may deliberately exclude neighboring paragraphs;
+            // pixel ownership still needs the original OCR lines around us.
+            .Select(line => MeasureLine(source, line, alignmentPeers, siblingBlocks, backing))
             .ToArray();
         if (styles.Length == 0)
         {
@@ -87,7 +92,7 @@ public static class SourceVisualStyleEstimator
         var weight = styles.GroupBy(static style => style.FontWeight).OrderByDescending(static group => group.Count()).First().Key;
         var category = styles.GroupBy(static style => style.FontCategory).OrderByDescending(static group => group.Count()).First().Key;
         var alignment = styles.GroupBy(static style => style.Alignment).OrderByDescending(static group => group.Count()).First().Key;
-        if(region.Role==VisualTextRole.Body && region.Lines.Count == 1 && alignmentPeers.Count < 3)
+        if(region.Lines.Count == 1 && region.SceneContainer is null)
             alignment=SourceTextAlignment.Left;
         var confidence = styles.All(static style => style.Confidence == VisualStyleConfidence.Low)
             ? VisualStyleConfidence.Low
@@ -98,30 +103,149 @@ public static class SourceVisualStyleEstimator
         // OCR rectangles and anti-aliasing are not reliable evidence for UI italics or
         // rotation. Preserve these only when a future detector has explicit line-level
         // consensus; ordinary screenshot text remains horizontal and non-italic.
+        // EstimateCore already returns this exact glyphHeight / measured ink
+        // ratio without rounding. Reuse that call-local result; empty-ink styles
+        // have no estimate and still take the original measurement path below.
         return new SourceVisualStyle(
             foreground, glyphHeight, Math.Max(glyphHeight, lineHeight), weight, category,
             false, alignment, 0, confidence,
-            Median(styles.Select((style,index) => style.GlyphHeightPixels
-                / TranslationTextLayoutPolicy.MeasureSourceInkRatio(region.Lines[index].Text,style.FontCategory))));
+            Median(styles.Select((style,index) => style.EstimatedFontSizePixels
+                ?? style.GlyphHeightPixels
+                    / TranslationTextLayoutPolicy.MeasureSourceInkRatio(region.Lines[index].Text,style.FontCategory))))
+        {
+            BaselineOffsetPixels = styles[0].BaselineOffsetPixels is { } baseline
+                ? region.Lines[0].Bounds.Top - region.Bounds.Top + baseline : null,
+        };
+    }
+
+    private static SourceVisualStyle MeasureLine(Bitmap source, OcrTextBlock line,
+        IReadOnlyList<OcrTextBlock> alignmentPeers, IReadOnlyList<OcrTextBlock> siblings, Color backing)
+    {
+        var sample = OwnedWordBounds(line, line, siblings);
+        var cache = alignmentPeers.Count == 1 ? SourceMeasurementScope.Current?.SingleLines : null;
+        var key = (source, line, sample, backing.ToArgb());
+        if (cache is not null && cache.TryGetValue(key, out var cached)) return cached;
+        var style = EstimateCore(source, line, alignmentPeers, backing, out _, out _, sample, measureRotation: false);
+        cache?.TryAdd(key, style);
+        return style;
     }
 
     public static SourceVisualStyle Estimate(
         Bitmap source,
         OcrTextBlock block,
         IReadOnlyList<OcrTextBlock> siblingBlocks,
-        Color backing) => EstimateCore(source, block, siblingBlocks, backing, out _, out _);
+        Color backing) => EstimateCore(source, block, siblingBlocks, backing, out _, out _,
+            OwnedWordBounds(block, block, siblingBlocks));
 
     internal static SourceVisualStyle EstimateWordStyle(
         Bitmap source,
         OcrTextBlock block,
         IReadOnlyList<OcrTextBlock> siblingBlocks,
-        Color backing)
+        Color backing,
+        OcrTextBlock? parentLine = null,
+        WordInkSampler? lineInk = null, SourceTextAlignment? knownAlignment = null)
     {
-        var style = EstimateCore(source, block, siblingBlocks, backing, out var candidates, out var localBacking);
+        var sampleBounds = OwnedWordBounds(block, parentLine, siblingBlocks);
+        lineInk ??= new WordInkSampler(source);
+        var style = EstimateCore(source, block, siblingBlocks, backing, out var candidates, out var localBacking,
+            sampleBounds, parentLine is null ? null : block.Bounds, lineInk, measureRotation: false,
+            alignmentOverride: knownAlignment ?? (parentLine is null ? null : EstimateAlignment(parentLine, siblingBlocks)));
         var isItalic = CanCheckWordItalic(block, style, backing)
             && HasConsistentWordItalic(localBacking.ToArgb() == backing.ToArgb()
-                ? candidates : ReadCandidates(source, block.Bounds, backing), block, style, backing);
-        return style with { IsItalic = isItalic, RotationDegrees = 0 };
+                ? candidates : lineInk.Select(sampleBounds, block.Bounds, backing), block, style, backing);
+        if (!isItalic) return style with { IsItalic = false, RotationDegrees = 0 };
+        var upright = TranslationTextLayoutPolicy.MeasureSourceMetrics(block.Text, style.FontCategory, style.FontWeight);
+        var italic = TranslationTextLayoutPolicy.MeasureSourceMetrics(block.Text, style.FontCategory, style.FontWeight, true);
+        var size = style.GlyphHeightPixels / italic.InkHeightPerEm;
+        var inkTop = style.BaselineOffsetPixels is { } baseline
+            ? baseline - (upright.BaselinePerEm-upright.InkTopPerEm) * style.EstimatedFontSizePixels!.Value : (double?)null;
+        return style with { IsItalic = true, RotationDegrees = 0, EstimatedFontSizePixels = size,
+            BaselineOffsetPixels = inkTop + (italic.BaselinePerEm-italic.InkTopPerEm) * size };
+    }
+
+    private static ClipRay.Core.Geometry.PixelRect OwnedWordBounds(OcrTextBlock block,
+        OcrTextBlock? parentLine, IReadOnlyList<OcrTextBlock> siblings)
+    {
+        if (parentLine is null) return block.Bounds;
+        var parent = parentLine.Bounds;
+        var center = parent.Top + parent.Height / 2;
+        var top = block.Bounds.Top;
+        var bottom = block.Bounds.Bottom;
+        foreach (var peer in siblings)
+        {
+            // Separate columns and text on the same baseline do not bound this
+            // line. Adjacent OCR line boxes can overlap vertically by padding.
+            var bounds = peer.Bounds;
+            if (Math.Min(bounds.Right, parent.Right) <= Math.Max(bounds.Left, parent.Left)) continue;
+            var peerCenter = bounds.Top + bounds.Height / 2;
+            if (Math.Abs(peerCenter - center) < Math.Min(bounds.Height, parent.Height) / 2) continue;
+            var boundary = (center + peerCenter) / 2;
+            if (peerCenter < center) top = Math.Max(top, boundary);
+            else bottom = Math.Min(bottom, boundary);
+        }
+        // CTC edges can cut through a terminal glyph. Search the owning line,
+        // then retain only ink components connected to pixels inside this word.
+        return new(parent.Left, top, parent.Width, Math.Max(0, bottom - top));
+    }
+
+    internal sealed class WordInkSampler(Bitmap source)
+    {
+        private (Rectangle Area, int Backing) _sample;
+        private List<InkPixel>? _ink;
+        private int[] _indices = [];
+
+        // Reuse a raster index for all words in a line. Positive entries are
+        // one-based ink indices, negative ones have been visited for this word.
+        // The output doubles as a breadth-first queue, preserving scan order.
+        internal List<InkPixel> Select(PixelRect sampleBounds, PixelRect seedBounds, Color backing)
+        {
+            var area = ClipToBitmap(source, sampleBounds);
+            var sample = (area, backing.ToArgb());
+            if (_ink is null || _sample != sample)
+            {
+                _ink = ReadCandidates(source, area, backing);
+                _indices = new int[checked(area.Width * area.Height)];
+                for (var i = 0; i < _ink.Count; i++)
+                {
+                    var pixel = _ink[i];
+                    _indices[(pixel.Y - area.Top) * area.Width + pixel.X - area.Left] = i + 1;
+                }
+                _sample = sample;
+            }
+
+            var output = new List<InkPixel>();
+            void Visit(int x, int y)
+            {
+                ref var index = ref _indices[(y - area.Top) * area.Width + x - area.Left];
+                if (index <= 0) return;
+                output.Add(_ink[index - 1]);
+                index = -index;
+            }
+
+            var left = (int)Math.Ceiling(Math.Max(seedBounds.Left, area.Left));
+            var top = (int)Math.Ceiling(Math.Max(seedBounds.Top, area.Top));
+            var right = (int)Math.Ceiling(Math.Min(seedBounds.Right, area.Right));
+            var bottom = (int)Math.Ceiling(Math.Min(seedBounds.Bottom, area.Bottom));
+            var head = 0;
+            for (var y = top; y < bottom; y++)
+            for (var x = left; x < right; x++)
+            {
+                Visit(x, y);
+                while (head < output.Count)
+                {
+                    var pixel = output[head++];
+                    for (var row = Math.Max(area.Top, pixel.Y - 1); row <= Math.Min(area.Bottom - 1, pixel.Y + 1); row++)
+                    for (var col = Math.Max(area.Left, pixel.X - 1); col <= Math.Min(area.Right - 1, pixel.X + 1); col++)
+                        Visit(col, row);
+                }
+            }
+            foreach (var pixel in output)
+            {
+                ref var index = ref _indices[(pixel.Y - area.Top) * area.Width + pixel.X - area.Left];
+                index = -index;
+            }
+            return output;
+        }
     }
 
     private static SourceVisualStyle EstimateCore(
@@ -130,21 +254,40 @@ public static class SourceVisualStyleEstimator
         IReadOnlyList<OcrTextBlock> siblingBlocks,
         Color backing,
         out List<InkPixel> candidates,
-        out Color sampledBacking)
+        out Color sampledBacking,
+        ClipRay.Core.Geometry.PixelRect? sampleBounds = null,
+        ClipRay.Core.Geometry.PixelRect? recognizedWordBounds = null,
+        WordInkSampler? wordInk = null,
+        bool measureRotation = true, SourceTextAlignment? alignmentOverride = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(block);
         ArgumentNullException.ThrowIfNull(siblingBlocks);
 
-        var matureColors = MortSourceColorAdapter.Analyze(source, block);
+        var matureBacking = MortSourceColorAdapter.FindBackground(source, block);
         // Tight OCR boxes can put a dense stem on every sampled inner edge.
         // Do not let that reverse foreground/background against the independently
         // sampled backing outside the text rectangle.
-        var localBacking = matureColors.Success && ColorDistance(matureColors.Background,backing)<=24
-            ? matureColors.Background : backing;
+        // A rounded button's outside ring can be the page color. Require the
+        // independently certified replacement substrate to agree before accepting
+        // a different local background; otherwise its fill becomes giant glyph ink.
+        var localBacking = backing;
+        var certifiedDifferentBacking = false;
+        if (matureBacking is { } background)
+        {
+            if (ColorDistance(background, backing) <= 24) localBacking = background;
+            else if (ColorDistance(background, TextReplacementMask.SampleBacking(source, block.Bounds)) <= 24)
+            {
+                localBacking = background;
+                certifiedDifferentBacking = true;
+            }
+        }
         sampledBacking = localBacking;
-        candidates = ReadCandidates(source, block.Bounds, localBacking);
-        var alignment = EstimateAlignment(block, siblingBlocks);
+        var area = sampleBounds ?? block.Bounds;
+        candidates = wordInk is not null && recognizedWordBounds is { } seedBounds
+            ? wordInk.Select(area, seedBounds, localBacking) : ReadCandidates(source, area, localBacking);
+        candidates = SelectTextLineBand(candidates, block);
+        var alignment = alignmentOverride ?? EstimateAlignment(block, siblingBlocks);
         var fontCategory = EstimateFontCategory(block);
         if (candidates.Count == 0)
         {
@@ -160,21 +303,12 @@ public static class SourceVisualStyleEstimator
                 VisualStyleConfidence.Low);
         }
 
-        var foregroundSeed = SelectDominantForeground(candidates, localBacking, out var ambiguousForeground);
-        // Flat glyph interiors carry the source color. Averaging their antialiased
-        // edge pixels shifts the color even on a clean, uniform background.
-        var foreground = foregroundSeed.GroupBy(static pixel => pixel.Color.ToArgb())
-            .OrderByDescending(static group => group.Count())
-            .ThenByDescending(static group => group.Average(static pixel => pixel.Distance))
-            .First().First().Color;
-        // Upstream's population/word-support winner can be an antialiased
-        // edge shade present in every word, rather than the source paint color.
-        // Keep its useful background estimate, but derive ink from supported
-        // local cores. Geometry includes their same-hue coverage ramp: measuring
-        // only pixels close to an edge shade drops dark stems and fine endpoints.
-        var stable = candidates.Where(pixel => !IsMateriallyDifferentHue(
-            foreground,pixel.Color,localBacking)).ToArray();
-        if (stable.Length < 4) stable = foregroundSeed;
+        var foreground = SelectDominantForeground(candidates, localBacking, out var ambiguousForeground, out var subpixel);
+        // A ClearType stroke has complementary color fringes on its two sides.
+        // Those pixels still belong to the same glyph, including its endpoints.
+        var stable = subpixel ? candidates.ToArray() : candidates.Where(pixel => !IsMateriallyDifferentHue(
+            foreground, pixel.Color, localBacking)).ToArray();
+        if (stable.Length < 4) stable = candidates.OrderByDescending(pixel => pixel.Distance).Take(4).ToArray();
 
         var minX = stable.Min(static pixel => pixel.X);
         var maxX = stable.Max(static pixel => pixel.X);
@@ -182,8 +316,20 @@ public static class SourceVisualStyleEstimator
         var maxY = stable.Max(static pixel => pixel.Y);
         var glyphWidth = Math.Max(1, maxX - minX + 1);
         var geometryHeight = Math.Max(1, maxY - minY + 1);
-        var glyphHeight = EstimateTypicalGlyphHeight(
-            stable, block.Bounds.Height, geometryHeight, block.Words.Count > 0);
+        // A colored control surface is independent backing evidence. Symmetric
+        // substantial gutters around its actual ink certify a centered label;
+        // a tight ordinary OCR rectangle has no such gutters.
+        var leftGutter = minX - block.Bounds.Left;
+        var rightGutter = block.Bounds.Right - maxX - 1;
+        if (certifiedDifferentBacking
+            && Math.Max(localBacking.R, Math.Max(localBacking.G, localBacking.B))
+                - Math.Min(localBacking.R, Math.Min(localBacking.G, localBacking.B)) >= 48
+            && Math.Min(leftGutter, rightGutter) >= geometryHeight / 2d
+            && Math.Abs(leftGutter - rightGutter) <= 2)
+            alignment = SourceTextAlignment.Center;
+        // A tight OCR rectangle is normal for a line without word boxes too.
+        // Missing optional word metadata is not evidence of an adjacent badge.
+        var glyphHeight = geometryHeight;
         var blockArea = Math.Max(1, block.Bounds.Width * block.Bounds.Height);
         var foregroundDistance=Math.Max(1,ColorDistance(foreground,localBacking));
         var inkCoverage = stable.Sum(pixel=>Math.Min(1,pixel.Distance/foregroundDistance)) / blockArea;
@@ -195,7 +341,9 @@ public static class SourceVisualStyleEstimator
             // Area / OCR-box area confuses dense glyphs (a, an, I) with bold.
             // Compare coverage with the SAME normal glyphs at the measured scale
             // instead. Antialiased coverage counts fractionally, not as solid ink.
-            var expectedArea=NormalGlyphArea(block.Text,fontCategory,sourceSize);
+            var mode = !subpixel ? ReferenceRasterMode.Grayscale
+                : foreground.G > localBacking.G ? ReferenceRasterMode.LightOnDark : ReferenceRasterMode.DarkOnLight;
+            var expectedArea = NormalGlyphArea(block.Text, fontCategory, sourceSize, glyphHeight, mode);
             if(expectedArea>0)
             {
                 var density=inkCoverage*blockArea/expectedArea;
@@ -203,14 +351,20 @@ public static class SourceVisualStyleEstimator
                     : density>=1.18 ? SourceFontWeight.SemiBold : SourceFontWeight.Normal;
             }
         }
-        var spread = foregroundSeed.Average(pixel => ColorDistance(pixel.Color, foreground));
-        var confidence = ambiguousForeground || spread > 48
+        var confidence = ambiguousForeground
             ? VisualStyleConfidence.Low
             : stable.Length >= 6 && geometryHeight >= 3
                 ? VisualStyleConfidence.High
                 : VisualStyleConfidence.Medium;
-        var rotation = EstimateRotation(stable, glyphWidth, geometryHeight);
-        var isItalic = Math.Abs(rotation) < 2 && EstimateItalicShear(stable, minY, maxY);
+        var rotation = measureRotation ? EstimateRotation(stable, glyphWidth, geometryHeight) : 0;
+        // A silhouette/shear guess is not word-consensus evidence. Measuring an
+        // italic face here and later clearing IsItalic changes the em/ink ratio
+        // beneath the final source size and baseline. Word style owns italics.
+        var isItalic = false;
+
+        var metrics = TranslationTextLayoutPolicy.MeasureSourceMetrics(block.Text,
+            fontCategory, weight, isItalic);
+        sourceSize = glyphHeight / metrics.InkHeightPerEm;
 
         return new SourceVisualStyle(
             foreground,
@@ -222,7 +376,11 @@ public static class SourceVisualStyleEstimator
             alignment,
             rotation,
             confidence,
-            sourceSize);
+            sourceSize)
+        {
+            BaselineOffsetPixels = minY - block.Bounds.Top
+                + (metrics.BaselinePerEm - metrics.InkTopPerEm) * sourceSize,
+        };
     }
 
     internal static bool HasConsistentWordItalic(Bitmap source,OcrTextBlock block,
@@ -281,117 +439,284 @@ public static class SourceVisualStyleEstimator
             && votes.Max(item=>item.Shear)-votes.Min(item=>item.Shear)<=.12;
     }
 
-    private static double NormalGlyphArea(string text,SourceFontCategory category,double size)
+    private static double NormalGlyphArea(string text, SourceFontCategory category, double size, double glyphHeight, ReferenceRasterMode mode)
     {
-        var family=category switch {
-            SourceFontCategory.Monospace=>"Cascadia Mono, Consolas, Microsoft YaHei UI",
-            SourceFontCategory.Serif=>"Georgia, Times New Roman, Microsoft YaHei UI",
-            _=>"Segoe UI, Microsoft YaHei UI"};
-        var layout=new TranslationTextLayout(true,size,size*1.5,SourceFontWeight.Normal,
-            category,false,SourceTextAlignment.Left,0,family);
-        return TranslationTextLayoutPolicy.Format(text,100_000,layout,System.Windows.Media.Brushes.Black)
-            .BuildGeometry(new System.Windows.Point()).GetArea();
+        // Compare raster coverage with raster coverage. Vector outline area
+        // misses hinting/grid fitting and systematically calls small regular UI
+        // text semibold. Both common sans families are plausible source evidence;
+        // a denser regular face must not become evidence of a heavier weight.
+        var families = category switch {
+            SourceFontCategory.Monospace => new[] { "Consolas" },
+            SourceFontCategory.Serif => new[] { "Georgia" },
+            _ => new[] { "Segoe UI", "Arial" }};
+        return families.Max(family =>
+        {
+            var first = NormalRasterArea(text, family, size, mode);
+            if (first.Height <= 0) return 0;
+            // WPF outline metrics infer an em size; the screenshot is hinted
+            // raster ink. At small sizes even one row of difference materially
+            // changes a short word's density. Match the reference ink height
+            // before treating its coverage as weight evidence.
+            var matched = NormalRasterArea(text, family, size * glyphHeight / first.Height, mode);
+            return matched.Height <= 0 ? 0 : matched.Area * Math.Pow(glyphHeight / matched.Height, 2);
+        });
     }
 
-    private static List<InkPixel> ReadCandidates(Bitmap source, ClipRay.Core.Geometry.PixelRect bounds, Color backing)
+    private static (double Area, double Height) NormalRasterArea(string text, string family, double size, ReferenceRasterMode mode)
+    {
+        var cache = SourceMeasurementScope.Current;
+        var key = (text, family, size, mode);
+        if (cache is not null && cache.Rasters.TryGetValue(key, out var measured)) return measured;
+        var started = TranslationPipelineTrace.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        using var ownedRaster = cache is null ? new ReferenceRaster() : null;
+        var (pixels, width, height) = (cache?.Raster ?? ownedRaster!).Draw(text, family, size, mode);
+        var area = 0d;
+        var top = height;
+        var bottom = -1;
+        for (var index = 0; index < pixels.Length; index++)
+        {
+            var rgb = mode == ReferenceRasterMode.LightOnDark ? pixels[index] : ~pixels[index];
+            var red = (rgb >> 16) & 255;
+            var coverage = red / 255d;
+            if (mode != ReferenceRasterMode.Grayscale)
+            {
+                // Use the same normalized RGB distance as the observed strokes.
+                var green = (rgb >> 8) & 255;
+                var blue = rgb & 255;
+                coverage = Math.Sqrt((red * red + green * green + blue * blue) / 3d) / 255d;
+            }
+            area += coverage;
+            // Source ReadCandidates uses the same minimum contrast cutoff.
+            if (coverage * 255 < MinimumInkDistance) continue;
+            top = Math.Min(top, index / width);
+            bottom = Math.Max(bottom, index / width);
+        }
+        var result = (area, bottom < top ? 0 : bottom - top + 1);
+        cache?.Rasters.TryAdd(key, result);
+        if (started != 0) TranslationPipelineTrace.Record("source_raster_measurement", new {
+            Text = text, Family = family, Size = size,
+            Milliseconds = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds });
+        return result;
+    }
+
+    // OCR rectangles include padding and can overlap the preceding account row
+    // or the following paragraph. A union of all same-colored pixels measures
+    // two baselines as one large glyph. Find the row supported across the text,
+    // then keep its continuous ink band, including its weaker ascenders/dots.
+    private static List<InkPixel> SelectTextLineBand(List<InkPixel> pixels, OcrTextBlock block)
+    {
+        if (pixels.Count < 8) return pixels;
+        var rows = pixels.GroupBy(pixel => pixel.Y).OrderBy(row => row.Key)
+            .Select(row => (Y: row.Key, Count: row.Count())).ToArray();
+        var peak = rows.Max(row => row.Count);
+        var bands = new List<(int Top, int Bottom, int Support)>();
+        var top = rows[0].Y;
+        var bottom = top;
+        var support = 0;
+        foreach (var row in rows)
+        {
+            if (row.Y - bottom > 3)
+            {
+                bands.Add((top, bottom, support));
+                top = row.Y;
+                support = 0;
+            }
+            bottom = row.Y;
+            // Population chooses a baseline, but must never define its ink
+            // boundary: a regular line's ascenders and descenders can have
+            // fewer than 15% of the pixels in its x-height rows.
+            if (row.Count >= Math.Max(2, peak * .15)) support += row.Count;
+        }
+        bands.Add((top, bottom, support));
+        if (bands.Count == 1) return pixels;
+        var winner = bands.OrderByDescending(band => band.Support)
+            .ThenBy(band => Math.Abs((band.Top + band.Bottom) / 2d
+                - (block.Bounds.Top + block.Bounds.Height / 2))).First();
+        // Dots and accents are disconnected from their stems. A fixed empty-row
+        // cutoff splits an ordinary "is" at larger UI scales and then mistakes
+        // its remaining x-height for the whole font. Reattach a small upper mark
+        // only when its columns belong to ink in the winning band. A neighboring
+        // text baseline has full-height letters rather than this mark/stem shape.
+        var winnerHeight = winner.Bottom - winner.Top + 1;
+        var stemColumns = pixels.Where(pixel => pixel.Y >= winner.Top && pixel.Y <= winner.Bottom)
+            .Select(pixel => pixel.X).ToHashSet();
+        var ownedTop = winner.Top;
+        foreach (var band in bands.Where(band => band.Bottom < winner.Top))
+        {
+            var markHeight = band.Bottom - band.Top + 1;
+            var gap = winner.Top - band.Bottom - 1;
+            if (markHeight > winnerHeight / 2d || gap > winnerHeight / 2d) continue;
+            var marks = pixels.Where(pixel => pixel.Y >= band.Top && pixel.Y <= band.Bottom).ToArray();
+            // A dot/accent has a stem below it, allowing a one-pixel raster edge.
+            var supported = marks.Count(pixel => stemColumns.Contains(pixel.X)
+                || stemColumns.Contains(pixel.X - 1) || stemColumns.Contains(pixel.X + 1));
+            if (supported < marks.Length * .75) continue;
+            ownedTop = Math.Min(ownedTop, band.Top);
+        }
+        return pixels.Where(pixel => pixel.Y >= ownedTop - 1 && pixel.Y <= winner.Bottom + 1).ToList();
+    }
+
+    private static Rectangle ClipToBitmap(Bitmap source, PixelRect bounds)
     {
         var left = Math.Clamp((int)Math.Floor(bounds.Left), 0, source.Width);
         var top = Math.Clamp((int)Math.Floor(bounds.Top), 0, source.Height);
         var right = Math.Clamp((int)Math.Ceiling(bounds.Right), left, source.Width);
         var bottom = Math.Clamp((int)Math.Ceiling(bounds.Bottom), top, source.Height);
+        return Rectangle.FromLTRB(left, top, right, bottom);
+    }
+
+    private static List<InkPixel> ReadCandidates(Bitmap source, PixelRect bounds, Color backing) =>
+        ReadCandidates(source, ClipToBitmap(source, bounds), backing);
+
+    private static List<InkPixel> ReadCandidates(Bitmap source, Rectangle area, Color backing)
+    {
         var pixels = new List<InkPixel>();
-        for (var y = top; y < bottom; y++)
-        for (var x = left; x < right; x++)
+        var colors = BitmapPixelRegion.ReadArgb(source, area);
+        var offset = 0;
+        var minimumSquaredDistance = MinimumInkDistance * MinimumInkDistance;
+        for (var y = area.Top; y < area.Bottom; y++)
+        for (var x = area.Left; x < area.Right; x++)
         {
-            var color = source.GetPixel(x, y);
-            var distance = ColorDistance(color, backing);
-            if (distance >= MinimumInkDistance) pixels.Add(new InkPixel(x, y, color, distance));
+            var argb = colors[offset++];
+            var red = ((argb >> 16) & 255) - backing.R;
+            var green = ((argb >> 8) & 255) - backing.G;
+            var blue = (argb & 255) - backing.B;
+            var squaredDistance = red * red + green * green + blue * blue;
+            if (squaredDistance >= minimumSquaredDistance)
+                pixels.Add(new InkPixel(x, y, Color.FromArgb(argb), Math.Sqrt(squaredDistance)));
         }
         return pixels;
     }
 
-    private static InkPixel[] SelectDominantForeground(
-        IReadOnlyList<InkPixel> candidates,
-        Color backing,
-        out bool ambiguous)
+    private struct PaintBucket
     {
-        var strongestDistance = candidates.Max(static pixel => pixel.Distance);
-        var minimumStableDistance = Math.Max(40, strongestDistance * 0.35);
-        var eligible = candidates
-            .Where(pixel => pixel.Distance >= minimumStableDistance)
-            .ToArray();
-        if (eligible.Length < 4)
+        internal int Count, Code;
+        internal double TotalDistance;
+        internal long Red, Green, Blue;
+        internal readonly double Mean => TotalDistance / Count;
+        internal readonly Color Seed => Color.FromArgb((int)Math.Round(Red / (double)Count),
+            (int)Math.Round(Green / (double)Count), (int)Math.Round(Blue / (double)Count));
+    }
+
+    private static Color SelectDominantForeground(List<InkPixel> candidates, Color backing,
+        out bool ambiguous, out bool subpixel)
+    {
+        subpixel = SubpixelInk.TryMeasure(candidates, static pixel => pixel.Color, backing,
+            out var paint, out var strongestDistance);
+        if (subpixel)
         {
             ambiguous = false;
-            return candidates
-                .OrderByDescending(static pixel => pixel.Distance)
-                .Take(Math.Clamp(candidates.Count / 4, 4, 64))
-                .ToArray();
+            return paint;
+        }
+        var minimumDistance = Math.Max(40, strongestDistance * .35);
+        var bins = new Dictionary<int, PaintBucket>();
+        static int Bin(Color c) => (c.R / 24 * 11 + c.G / 24) * 11 + c.B / 24;
+        var eligible = 0;
+        foreach (var pixel in candidates)
+        {
+            if (pixel.Distance < minimumDistance) continue;
+            var color = pixel.Color;
+            var code = Bin(color);
+            ref var bin = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(bins, code, out _);
+            bin.Code = code;
+            bin.Red += color.R; bin.Green += color.G; bin.Blue += color.B;
+            bin.Count++;
+            bin.TotalDistance += pixel.Distance;
+            eligible++;
         }
 
-        var clusters = eligible
-            .GroupBy(static pixel => (
-                Red: pixel.Color.R / 24,
-                Green: pixel.Color.G / 24,
-                Blue: pixel.Color.B / 24))
-            .Select(static group => new
-            {
-                Pixels = group.ToArray(),
-                Score = group.Count() * Math.Sqrt(group.Average(static pixel => pixel.Distance)),
-            })
-            .OrderByDescending(static group => group.Score)
-            .ThenByDescending(static group => group.Pixels.Average(static pixel => pixel.Distance))
+        if (eligible < 4)
+        {
+            var small = candidates.OrderByDescending(static pixel => pixel.Distance)
+                .Take(Math.Clamp(candidates.Count / 4, 4, 64)).ToArray();
+            var ink = MostFrequent(small);
+            ambiguous = small.Average(pixel => ColorDistance(pixel.Color, ink)) > 48;
+            return ink;
+        }
+
+        // Rank bins by population and contrast, then look for supported cores
+        // in decreasing contrast order. Avoid allocating one array per shade.
+        var shades = bins.Values.Select(bin => (bin.Code, bin.Seed, Score: bin.Count * Math.Sqrt(bin.Mean), bin.Mean))
+            .OrderByDescending(static shade => shade.Score).ThenByDescending(static shade => shade.Mean)
             .ToArray();
-        var strongest = clusters[0];
-        var strongestColor = Average(strongest.Pixels.Select(static pixel => pixel.Color));
-        ambiguous = clusters.Skip(1).Any(cluster =>
-            cluster.Score >= strongest.Score * 0.55
-            && IsMateriallyDifferentHue(
-                strongestColor,
-                Average(cluster.Pixels.Select(static pixel => pixel.Color)),
-                backing));
-        // Each antialiased pixel lies on a coverage ramp from backing to ink.
-        // Population is useful for selecting the ink hue, but not opacity: a
-        // thin font can contain more gray edge pixels than solid interiors.
-        // Require both population and two-dimensional support so an isolated
-        // dark point cannot become the source color. True pale gray remains
-        // pale: there is no darker supported cluster to substitute for it.
-        // Neighboring buckets can split the same coverage core at a quantizer
-        // boundary. Measure support in a continuous color neighborhood instead
-        // of rejecting two dark pixels supported by adjacent near-dark pixels.
-        var core=clusters.Select(cluster=>new {
-                Seed=Average(cluster.Pixels.Select(pixel=>pixel.Color)),CorePixels=cluster.Pixels})
-            .Select(cluster=>new {cluster.Seed,cluster.CorePixels,
-                Pixels=eligible.Where(pixel=>ColorDistance(pixel.Color,cluster.Seed)<=36).ToArray()})
-            .Where(cluster=>cluster.Pixels.Length>=Math.Max(4,eligible.Length*.02)
-                && cluster.Pixels.Select(pixel=>pixel.X).Distinct().Take(2).Count()==2
-                && cluster.Pixels.Select(pixel=>pixel.Y).Distinct().Take(2).Count()==2
-                && !IsMateriallyDifferentHue(strongestColor,cluster.Seed,backing))
-            .OrderByDescending(cluster=>ColorDistance(cluster.Seed,backing)).FirstOrDefault();
-        // Neighbor shades certify support only; letting their population choose
-        // the final paint color would again turn the core into an edge shade.
-        return core?.CorePixels ?? strongest.Pixels;
+        var dominant = shades[0];
+        ambiguous = shades.Skip(1).Any(shade => shade.Score >= dominant.Score * .55
+            && IsMateriallyDifferentHue(dominant.Seed, shade.Seed, backing));
+        var winner = dominant.Code;
+        var minimumSupport = (int)Math.Ceiling(Math.Max(4, eligible * .02));
+        foreach (var shade in shades.OrderByDescending(shade => ColorDistanceSquared(shade.Seed, backing)))
+        {
+            if (IsMateriallyDifferentHue(dominant.Seed, shade.Seed, backing)
+                || !HasCoreSupport(candidates, shade.Seed, minimumSupport, minimumDistance)) continue;
+            winner = shade.Code;
+            break;
+        }
+        // Neighbor shades certify support only. Choose the modal exact color
+        // inside the winning bin, never an average between paint and backing.
+        var foreground = MostFrequent(candidates.Where(pixel => pixel.Distance >= minimumDistance && Bin(pixel.Color) == winner));
+        return foreground;
+    }
+
+    private static Color MostFrequent(IEnumerable<InkPixel> pixels)
+    {
+        var colors = new Dictionary<int, (int Count, double Total)>();
+        foreach (var pixel in pixels)
+        {
+            ref var entry = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(
+                colors, pixel.Color.ToArgb(), out _);
+            entry.Count++;
+            entry.Total += pixel.Distance;
+        }
+        var paint = Color.Empty;
+        var bestCount = 0;
+        var bestTotal = 0d;
+        foreach (var (argb, entry) in colors)
+        {
+            // Equal counts have equal denominators when comparing means.
+            if (entry.Count < bestCount || (entry.Count == bestCount && entry.Total <= bestTotal)) continue;
+            bestCount = entry.Count;
+            bestTotal = entry.Total;
+            paint = Color.FromArgb(argb);
+        }
+        return paint;
+    }
+
+    private static bool HasCoreSupport(List<InkPixel> pixels, Color seed, int minimumSupport, double minimumDistance)
+    {
+        var count = 0;
+        var firstX = 0;
+        var firstY = 0;
+        var spansColumns = false;
+        var spansRows = false;
+        foreach (var pixel in pixels)
+        {
+            if (pixel.Distance < minimumDistance || ColorDistanceSquared(pixel.Color, seed) > 36 * 36) continue;
+            if (count == 0)
+            {
+                firstX = pixel.X;
+                firstY = pixel.Y;
+            }
+            count++;
+            spansColumns |= pixel.X != firstX;
+            spansRows |= pixel.Y != firstY;
+            if (count >= minimumSupport && spansColumns && spansRows) return true;
+        }
+        return false;
     }
 
     private static bool IsMateriallyDifferentHue(Color first, Color second, Color backing)
     {
-        if (ColorDistance(first, second) < 72) return false;
-        var firstVector = new[]
-        {
-            (double)first.R - backing.R,
-            first.G - backing.G,
-            first.B - backing.B,
-        };
-        var secondVector = new[]
-        {
-            (double)second.R - backing.R,
-            second.G - backing.G,
-            second.B - backing.B,
-        };
-        var firstLength = Math.Sqrt(firstVector.Sum(static value => value * value));
-        var secondLength = Math.Sqrt(secondVector.Sum(static value => value * value));
+        if (ColorDistanceSquared(first, second) < 72 * 72) return false;
+        var firstRed = first.R - backing.R;
+        var firstGreen = first.G - backing.G;
+        var firstBlue = first.B - backing.B;
+        var secondRed = second.R - backing.R;
+        var secondGreen = second.G - backing.G;
+        var secondBlue = second.B - backing.B;
+        var firstLength = Math.Sqrt(firstRed * firstRed + firstGreen * firstGreen + firstBlue * firstBlue);
+        var secondLength = Math.Sqrt(secondRed * secondRed + secondGreen * secondGreen + secondBlue * secondBlue);
         if (firstLength < 1 || secondLength < 1) return false;
-        var cosine = firstVector.Zip(secondVector, static (left, right) => left * right).Sum()
+        var cosine = (firstRed * secondRed + firstGreen * secondGreen + firstBlue * secondBlue)
             / (firstLength * secondLength);
         return cosine < 0.96;
     }
@@ -448,15 +773,13 @@ public static class SourceVisualStyleEstimator
 
     private static SourceFontCategory EstimateFontCategory(OcrTextBlock block)
     {
-        var widths = block.Words
-            .Where(static word => word.Text.Length > 0)
-            .Select(static word => word.Bounds.Width / word.Text.Length)
-            .Where(static width => width > 0)
-            .ToArray();
-        if (widths.Length < 3) return SourceFontCategory.SansSerif;
-        var mean = widths.Average();
-        var deviation = Math.Sqrt(widths.Average(width => Math.Pow(width - mean, 2)));
-        return deviation / mean <= 0.12 ? SourceFontCategory.Monospace : SourceFontCategory.SansSerif;
+        // CTC/word boxes locate recognized text; some engines distribute their
+        // widths proportionally to character count. That is not typeface
+        // evidence. A false monospace inference changes CJK glyphs and even the
+        // estimated source size. Use the ordinary UI family until an actual
+        // typeface observation exists; explicit SourceVisualStyle categories
+        // remain supported by the renderer.
+        return SourceFontCategory.SansSerif;
     }
 
     private static double EstimateRotation(IReadOnlyList<InkPixel> pixels, int glyphWidth, int glyphHeight)
@@ -470,38 +793,6 @@ public static class SourceVisualStyleEstimator
         if (varianceX <= varianceY) return 0;
         var angle = 0.5 * Math.Atan2(2 * covariance, varianceX - varianceY) * 180 / Math.PI;
         return Math.Abs(angle) is >= 2 and <= 30 ? angle : 0;
-    }
-
-    private static int EstimateTypicalGlyphHeight(
-        IReadOnlyList<InkPixel> pixels,
-        double boundsHeight,
-        int geometryHeight,
-        bool hasOcrWords)
-    {
-        var columnSpans = pixels
-            .GroupBy(static pixel => pixel.X)
-            .Select(static column => column.Max(static pixel => pixel.Y) - column.Min(static pixel => pixel.Y) + 1)
-            .Order()
-            .ToArray();
-        if (columnSpans.Length == 0) return 1;
-        // OCR word geometry can be tight around ordinary ascenders/descenders.
-        // A complete-height ink box alone is not evidence of an adjacent badge.
-        if (hasOcrWords) return Math.Min(geometryHeight, Math.Max(1,(int)Math.Round(boundsHeight)));
-        var middle = columnSpans.Length / 2;
-        var columnMedian = columnSpans.Length % 2 == 0
-            ? Math.Max(1, (int)Math.Round((columnSpans[middle - 1] + columnSpans[middle]) / 2d))
-            : Math.Max(1, columnSpans[middle]);
-        if (geometryHeight <= boundsHeight * 0.8)
-        {
-            var ocrFloor = hasOcrWords ? boundsHeight * 0.62 : 1;
-            return Math.Max(geometryHeight, (int)Math.Round(ocrFloor));
-        }
-
-        // A glyph box that spans nearly the complete OCR height usually contains
-        // an adjacent icon or badge. Recover the dominant text scale from the
-        // column evidence, but keep it within conservative OCR-box proportions.
-        var recovered = Math.Max(columnMedian * 2.2, boundsHeight * 0.4);
-        return Math.Max(1, (int)Math.Round(Math.Min(boundsHeight * 0.64, recovered)));
     }
 
     private static bool EstimateItalicShear(IReadOnlyList<InkPixel> pixels, int minY, int maxY)
@@ -536,26 +827,18 @@ public static class SourceVisualStyleEstimator
             : ordered[middle];
     }
 
-    private static Color Average(IEnumerable<Color> colors)
-    {
-        var array = colors.ToArray();
-        return Color.FromArgb(
-            255,
-            (int)Math.Round(array.Average(static color => color.R)),
-            (int)Math.Round(array.Average(static color => color.G)),
-            (int)Math.Round(array.Average(static color => color.B)));
-    }
-
     private static Color ChooseContrastForeground(Color backing) =>
         0.2126 * backing.R + 0.7152 * backing.G + 0.0722 * backing.B < 140 ? Color.White : Color.Black;
 
-    private static double ColorDistance(Color first, Color second)
+    private static double ColorDistance(Color first, Color second) => Math.Sqrt(ColorDistanceSquared(first, second));
+
+    private static int ColorDistanceSquared(Color first, Color second)
     {
         var red = first.R - second.R;
         var green = first.G - second.G;
         var blue = first.B - second.B;
-        return Math.Sqrt(red * red + green * green + blue * blue);
+        return red * red + green * green + blue * blue;
     }
 
-    private sealed record InkPixel(int X, int Y, Color Color, double Distance);
+    internal sealed record InkPixel(int X, int Y, Color Color, double Distance);
 }

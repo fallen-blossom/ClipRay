@@ -96,8 +96,13 @@ public static class RapidOcrThreadPolicy
 }
 
 internal sealed class RapidOcrRuntime(bool useKoreanSupplement = false, bool useLatinModel = false, int? threadCountOverride = null, bool disableSpinning = true, Action<OcrResult>? observeResult = null,
-    Action<OcrRuntimeStageTrace>? observeStage = null, Action<SKBitmap, RapidOcrOptions>? observeDetectorInput = null) : IOcrRuntime, IOcrWarmup, IDisposable, IAsyncDisposable
+    Action<OcrRuntimeStageTrace>? observeStage = null, Action<SKBitmap, RapidOcrOptions>? observeDetectorInput = null,
+    OcrStageMeter? reviewMeter = null) : IOcrRuntime, IOcrWarmup, IDisposable, IAsyncDisposable
 {
+    // Only cache the native observation. Script supplements, Windows recovery,
+    // ownership and placement are evaluated anew on each screenshot.
+    private readonly ExactOcrCropCache<IReadOnlyList<OcrWord>>? _reviewCache =
+        reviewMeter is not null && !useKoreanSupplement && !useLatinModel ? new(48, 2 * 1024 * 1024) : null;
     private const string ClassifierName = "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx";
     private const string V5DetectorName = "ch_PP-OCRv5_mobile_det.onnx";
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -107,7 +112,18 @@ internal sealed class RapidOcrRuntime(bool useKoreanSupplement = false, bool use
     private bool _disposed;
     private readonly AsyncResourceLifetime _lifetime = new();
 
-    public async Task<IReadOnlyList<OcrWord>> RecognizeAsync(Bitmap bitmap, CancellationToken cancellationToken)
+    // A view of this very same session. The normal reader owns all native
+    // resources, its gate, lifetime, and retirement also cover compact reads.
+    internal sealed class CompactRegionReader(RapidOcrRuntime owner) : IOcrRuntime
+    {
+        public Task<IReadOnlyList<OcrWord>> RecognizeAsync(Bitmap bitmap, CancellationToken token) =>
+            owner.ReadAsync(bitmap, token, compactRegion: true);
+    }
+
+    public Task<IReadOnlyList<OcrWord>> RecognizeAsync(Bitmap bitmap, CancellationToken cancellationToken) =>
+        ReadAsync(bitmap, cancellationToken, compactRegion: false);
+
+    private async Task<IReadOnlyList<OcrWord>> ReadAsync(Bitmap bitmap, CancellationToken cancellationToken, bool compactRegion)
     {
         ArgumentNullException.ThrowIfNull(bitmap);
         using var admission = _lifetime.Enter();
@@ -124,6 +140,17 @@ internal sealed class RapidOcrRuntime(bool useKoreanSupplement = false, bool use
         try
         {
             observeStage?.Invoke(new("runtime-wait", phase.Elapsed.TotalMilliseconds));
+            OcrLineRecognitionCache.Pixels? key = null;
+            if (!compactRegion && _reviewCache is not null && skBitmap.Width <= OcrRegionalReview.CompactSide
+                && skBitmap.Height <= OcrRegionalReview.CompactSide)
+            {
+                key = OcrLineRecognitionCache.Snapshot(skBitmap, cancellationToken);
+                if (_reviewCache.Find(key) is { } cached)
+                {
+                    reviewMeter!.RecordRegionHit();
+                    return cached;
+                }
+            }
             var result = await Task.Run(
                 () =>
                 {
@@ -133,6 +160,8 @@ internal sealed class RapidOcrRuntime(bool useKoreanSupplement = false, bool use
                     cancellationToken.ThrowIfCancellationRequested();
                     var options = (useKoreanSupplement || useLatinModel ? RapidOcrOptions.Default : RapidOcrOptions.PPOCRv6)
                         with { DoAngle = false, ReturnWordBox = true, ReturnSingleCharBox = false };
+                    if (compactRegion && !useKoreanSupplement && !useLatinModel)
+                        options = options with { LimitSideLen = OcrRegionalReview.CompactSide };
                     observeDetectorInput?.Invoke(skBitmap, options);
                     phase.Restart();
                     var output = ocr.Detect(skBitmap, options);
@@ -141,8 +170,11 @@ internal sealed class RapidOcrRuntime(bool useKoreanSupplement = false, bool use
                 },
                 cancellationToken).ConfigureAwait(false);
             observeResult?.Invoke(result);
-            return ConvertResult(result, _recognizerModelId,
+            var words = ConvertResult(result, _recognizerModelId,
                 useLatinModel ? "latin" : useKoreanSupplement ? "korean" : "multilingual", _recognizerModelSha256);
+            if (key is not null && words.Count != 0 && !cancellationToken.IsCancellationRequested)
+                _reviewCache!.Store(key, words);
+            return words;
         }
         finally { _gate.Release(); }
     }
@@ -284,5 +316,5 @@ internal sealed class RapidOcrRuntime(bool useKoreanSupplement = false, bool use
         _ = DisposeAsync();
     }
     public ValueTask DisposeAsync() => new(_lifetime.RetireAsync(() => Task.Run(() =>
-    { _disposed = true; _ocr?.Dispose(); _ocr = null; })));
+    { _disposed = true; _reviewCache?.Clear(); _ocr?.Dispose(); _ocr = null; })));
 }

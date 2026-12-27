@@ -4,6 +4,16 @@
 
 源码包不包含模型权重、Python 运行时或预编译 llama.cpp。应用工程会复制这些组件；因此，运行完整应用构建前要先准备下面的文件，不能把缺少这些文件的构建当作完整离线版。
 
+## 测试辅助程序的资源复用
+
+`ClipRay.MachineProcessProbe` 由测试调用方传入仓库里的 Python 解释器和 `worker_fixture.py`。`ClipRay.ScrollFixture` 从工作区读取滚动场景，`ClipRay.RecordingFixture` 使用系统录制组件。三者都不负责运行 OCR 或加载翻译模型，显式导入 `tests/FixtureAssets.targets`，从各自的开发构建复制清单中去掉 `models/` 和 `machine-translation/`。保留应用引用、运行程序集、顶层许可证和第三方声明。省略的运行时连同内部许可文件保留在原始资源与应用输出内。应用、其他测试与发布目录仍按原工程配置准备资源。
+
+`RecordingFixture` 未列入解决方案，核对时单独构建 `tests/ClipRay.RecordingFixture/ClipRay.RecordingFixture.csproj`。
+
+滚动夹具可用 `--smoke` 检查 40 行场景加载。录制夹具可用 `--mft-encoders` 检查系统媒体组件枚举。两项都不需要桌面捕获，不能作为真实滚动或录制效果验收。夹具日后若增加依赖模型的功能，需要重新核对工作区资源来源和复制清单。
+
+升级 .NET SDK 后，使用独立的空 `--artifacts-path` 构建 Release 进行一次核对。检查辅助程序没有上述两个目录，应用输出包含原文件。重跑 `MachineReliabilityTests` 的 UTF-8、stderr、取消、超时、无效响应后重试五项，并检查子进程退出。日常开发继续使用已有的增量目录。不要为了这项优化手动清除旧输出。
+
 ## 两版共用的组件
 
 | 目录 | 内容与来源 |
@@ -35,7 +45,7 @@ dotnet build ClipRay.sln -c Release --no-restore
 ./tests/Run-BackgroundTests.ps1 -SkipBuild -CollectOnly
 ```
 
-后台检查逐组运行九个阶段、Stage7 返修组和 Core.Tests，使用注入依赖、离屏窗口和独立临时文件；集合输出不执行测试。App.Tests 无参数、未知参数或未知用例返回 2；完整历史用例只能显式选择 `--legacy-all-tests`，其中包含实际系统入口，不能当作后台检查。故意失败用例只由 `-FailureSentinel` 选择，并将失败退出码传给调用方。
+后台检查逐组运行九个阶段、Stage7 返修组、托盘与设置、交付结果、媒体恢复、翻译默认值和 Core.Tests，使用注入依赖、离屏窗口和独立临时文件；集合输出不执行测试。App.Tests 无参数、未知参数或未知用例返回 2；完整历史用例只能显式选择 `--legacy-all-tests`，其中包含实际系统入口，不能当作后台检查。故意失败用例只由 `-FailureSentinel` 选择，并将失败退出码传给调用方。
 
 开始录屏快捷键为 `Ctrl+Win+Z`。自动测试不代表前台录屏或翻译质量已经验收；前台检查应另外记录实际版本、动作和结果。
 

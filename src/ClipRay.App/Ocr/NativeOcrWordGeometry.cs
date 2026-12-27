@@ -65,7 +65,7 @@ internal static class NativeOcrWordGeometry
         string parentText, OcrWordEvidence evidence)
     {
         var chars = line.Chars; var columns = line.CharCols; var scores = line.CharScores;
-        var totalColumns = float.IsFinite(line.LineTxtLen) && line.LineTxtLen > 0 ? line.LineTxtLen : line.ColCount;
+        var totalColumns = ColumnSpan(line);
         if (crop.IsEmpty || chars is not { Length: > 0 } || columns is null || scores is null
             || chars.Length != columns.Length || chars.Length != scores.Length || totalColumns <= 0
             || Compact(parentText) != Compact(string.Concat(chars))) return [];
@@ -114,6 +114,9 @@ internal static class NativeOcrWordGeometry
 
         void Flush() { if (current.Count > 0) { groups.Add(current); current = []; } }
     }
+
+    internal static float ColumnSpan(TextLine line) =>
+        float.IsFinite(line.LineTxtLen) && line.LineTxtLen > 0 ? line.LineTxtLen : line.ColCount;
 
     private static string Compact(string text) => string.Concat(text.Where(character => !char.IsWhiteSpace(character)));
     private sealed record Cell(List<int> Indices, double Left, double Right);

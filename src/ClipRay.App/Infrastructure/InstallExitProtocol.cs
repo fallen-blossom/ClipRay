@@ -55,10 +55,16 @@ public sealed class InstallExitClient(IInstallExitBackend backend)
             {
                 if (!string.Equals(process.Identity.ExecutablePath, executablePath, StringComparison.OrdinalIgnoreCase)) return false;
                 var request = new InstallExitRequest(InstallExitProtocol.Version, Guid.NewGuid(), process.Identity);
+                // WaitAsync alone misses synchronous stalls before a Task is
+                // returned. Under load its timer can also lose to a late reply.
+                // Preserve the existing per-operation limits in both cases.
+                var started = Stopwatch.GetTimestamp();
                 var response = await backend.RequestAsync(scope, request, timeout, token).WaitAsync(timeout,token);
-                if (response is null || response.Protocol != request.Protocol || response.RequestId != request.RequestId
+                if (token.IsCancellationRequested || Expired(started, timeout) || response is null || response.Protocol != request.Protocol || response.RequestId != request.RequestId
                     || !InstallExitProtocol.Same(response.Target,request.Target) || response.Status != "retired") return false;
-                if (!await process.WaitForExitAsync(timeout,token).WaitAsync(timeout,token)) return false;
+                started = Stopwatch.GetTimestamp();
+                if (!await process.WaitForExitAsync(timeout,token).WaitAsync(timeout,token)
+                    || token.IsCancellationRequested || Expired(started, timeout)) return false;
             }
             after = backend.Find(executablePath);
             return after.Complete && !after.SiblingInstallRunning && after.Targets.Count == 0;
@@ -70,6 +76,9 @@ public sealed class InstallExitClient(IInstallExitBackend backend)
             if (after is not null) foreach (var item in after.Targets) item.Dispose();
         }
     }
+
+    private static bool Expired(long started, TimeSpan timeout) =>
+        timeout != Timeout.InfiniteTimeSpan && Stopwatch.GetElapsedTime(started) >= timeout;
 }
 
 public sealed class InstallMaintenance(IInstallExitBackend processes)

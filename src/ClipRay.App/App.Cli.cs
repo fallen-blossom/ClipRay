@@ -78,6 +78,17 @@ public partial class App
                 {
                     Version = typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
                     ProcessId = Environment.ProcessId,
+                    RegionShortcut = new
+                    {
+                        PrimaryRegistered = _settings is { } bindings &&
+                            _hotkeyRegistration?.IsRegistered("region.primary", bindings.RegionCaptureHotkey) == true,
+                        SecondaryRegistered = _settings?.RegionCaptureSecondaryHotkey is { } secondary
+                            ? _hotkeyRegistration?.IsRegistered("region.secondary", secondary) == true : (bool?)null,
+                        DedicatedListener = _regionFrames?.ListenerRunning == true,
+                        BlankReady = _regionFrames?.HasBlank == true,
+                        Opening = Volatile.Read(ref _openingRegion) is not null,
+                        EditorOpen = _overlay is not null,
+                    },
                     Recording = CliRecordingState(),
                 });
                 case "recording-settings":
@@ -107,7 +118,7 @@ public partial class App
                 }
                 case "recording-start":
                 {
-                    if (_overlay is not null || _longCaptureCancellation is not null) return Reply(false,"capture-ui-busy",4);
+                    if (_overlay is not null || _longCaptureCancellation is not null || Volatile.Read(ref _openingRegion) is not null) return Reply(false,"capture-ui-busy",4);
                     var region = request.Region;
                     if (region is not { Length:4 } || region[2] is <2 or >16384 || region[3] is <2 or >16384)
                         return Reply(false,"invalid-region",2);

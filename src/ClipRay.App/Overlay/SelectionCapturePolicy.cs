@@ -63,7 +63,7 @@ public static class SelectionCapturePolicy
             }
 
             var selectedWords = block.Words
-                .Where(word => BelongsToSelection(relativeSelection, word.Bounds))
+                .Where(word => BelongsToSelection(relativeSelection, word.SelectionFootprint))
                 .ToArray();
             foreach (var selectedBlock in OcrBlockGrouping.GroupWords(selectedWords))
             {
@@ -97,6 +97,7 @@ public static class SelectionCapturePolicy
                     }
                     constrained.Add(selectedBlock with
                     {
+                        Text = PreserveVerifiedSpacing(block, selectedBlock),
                         Bounds = clipped,
                         PrimaryRecognitionText = block.PrimaryRecognitionText,
                         PrimaryRecognitionWords = parents,
@@ -111,6 +112,36 @@ public static class SelectionCapturePolicy
             .OrderBy(static block => block.Bounds.Top)
             .ThenBy(static block => block.Bounds.Left)
             .ToArray();
+    }
+
+    // Both CTC and Windows geometry can split one word into smaller boxes.
+    // Regrouping must preserve validated separators in the selected run.
+    // Read separators only, never copy a parent's unselected text into scope.
+    private static string PreserveVerifiedSpacing(OcrTextBlock original, OcrTextBlock selected)
+    {
+        if (original.PrimaryRecognitionWords.Count != 1 || selected.Words.Count < 2) return selected.Text;
+        var windowsGeometry = original.WhitespaceRepair == "windows-word-boundaries"
+            || selected.Words.All(word => word.Evidence?.EngineId == "windows-ocr");
+        if (!windowsGeometry && !selected.Text.Any(c => c is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff'
+                or >= '\uac00' and <= '\ud7af')) return selected.Text;
+        var text = original.Text.AsSpan();
+        var result = new System.Text.StringBuilder();
+        var count = 0;
+        foreach (var word in original.Words)
+        {
+            var before = text.Length;
+            text = text.TrimStart();
+            if (word.Text.Length == 0 || !text.StartsWith(word.Text, StringComparison.Ordinal)) return selected.Text;
+            if (count < selected.Words.Count && ReferenceEquals(word, selected.Words[count]))
+            {
+                if (count > 0 && text.Length < before) result.Append(' ');
+                result.Append(word.Text);
+                count++;
+            }
+            else if (count > 0 && count < selected.Words.Count) return selected.Text;
+            text = text[word.Text.Length..];
+        }
+        return count == selected.Words.Count && text.Trim().IsEmpty ? result.ToString() : selected.Text;
     }
 
     private static bool BelongsToSelection(PixelRect selection, PixelRect candidate) => Classify(selection,candidate)=="selected";

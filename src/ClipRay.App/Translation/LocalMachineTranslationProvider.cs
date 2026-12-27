@@ -115,17 +115,17 @@ public sealed class LocalMachineTranslationProvider(IMachineTranslationProcess p
                     requestIndex,
                     segmentIndex,
                     segment.Text,
-                    segment.ShouldTranslate && !ShouldPreserveWithoutModel(requests[requestIndex]))))
+                    segment.ShouldTranslate && !ShouldPreserveWithoutModel(requests[requestIndex], item))))
             .Where(static item => item.ShouldTranslate)
             .ToArray();
 
         if (workItems.Length == 0)
         {
-            return requests.Select(static request =>
+            return requests.Select((request, index) =>
                 new TranslationResult(
                     true,
                     request.OcrText,
-                    ShouldPreserveWithoutModel(request) ? "machine-preserved" : "machine-completed")).ToArray();
+                    ShouldPreserveWithoutModel(request, protectedTexts[index]) ? "machine-preserved" : "machine-completed")).ToArray();
         }
 
         IReadOnlyList<string> translated;
@@ -233,7 +233,7 @@ public sealed class LocalMachineTranslationProvider(IMachineTranslationProcess p
                 continue;
             }
 
-            if (ShouldPreserveWithoutModel(requests[requestIndex]))
+            if (ShouldPreserveWithoutModel(requests[requestIndex], protectedTexts[requestIndex]))
             {
                 results[requestIndex] = new TranslationResult(
                     true,
@@ -250,6 +250,10 @@ public sealed class LocalMachineTranslationProvider(IMachineTranslationProcess p
                     Diagnostic:new TranslationDiagnostic(TranslationDiagnosticKind.ProtectedContentChanged,TranslationDiagnosticStage.Initial));
                 continue;
             }
+            var clockCorrection = IsEnglish(requests[requestIndex].SourceLanguage)
+                && IsSimplifiedChinese(requests[requestIndex].TargetLanguage)
+                ? ClockTranslationIntegrity.CorrectPeriod(requests[requestIndex].OcrText, restored) : null;
+            if (clockCorrection is not null) restored = clockCorrection.Text;
             var mismatch = TranslationContentIntegrity.FindMismatch(requests[requestIndex].OcrText, restored);
             if (mismatch is null)
             {
@@ -285,10 +289,18 @@ public sealed class LocalMachineTranslationProvider(IMachineTranslationProcess p
                                 mapped.Add(alignment with { SourceStart = sourceOffset + alignment.SourceStart,
                                     TargetStart = targetOffset + leadingSource + alignment.TargetStart - leadingTarget });
                     }
+                    else if (!segment.ShouldTranslate && segment.Text.Length > 0)
+                    {
+                        // This literal was copied by the plan, so repeated target-script
+                        // spans have exact provenance even when text search is ambiguous.
+                        mapped.Add(new(sourceOffset, segment.Text.Length, targetOffset, segment.Text.Length,
+                            Evidence: TranslationStyleAlignmentEvidence.ExactText));
+                    }
                     sourceOffset += segment.Text.Length;
                     targetOffset += output.Length;
                 }
-                results[requestIndex] = new TranslationResult(true, restored, "machine-completed") { TextAlignments = mapped };
+                results[requestIndex] = new TranslationResult(true, restored, "machine-completed")
+                { TextAlignments = clockCorrection is null ? mapped : clockCorrection.Alignments };
                 continue;
             }
             try { onIntegrityFailure?.Invoke(requests[requestIndex].OcrText, restored, mismatch.Value); }
@@ -316,6 +328,9 @@ public sealed class LocalMachineTranslationProvider(IMachineTranslationProcess p
                         },
                         TranslationDiagnosticStage.Initial));
         }
+        for (var index = 0; index < results.Length; index++)
+            if (IsEnglish(requests[index].SourceLanguage))
+                results[index] = StandaloneWeekdayRepetition.Repair(requests[index].OcrText, results[index]);
         if (executionEvidence is not null)
             for (var index = 0; index < results.Length; index++)
             {
@@ -337,26 +352,15 @@ public sealed class LocalMachineTranslationProvider(IMachineTranslationProcess p
         else if (_process is IDisposable disposable) await Task.Run(disposable.Dispose).ConfigureAwait(false);
     }
 
-    private static bool ShouldPreserveWithoutModel(TranslationRequest request) =>
+    private static bool ShouldPreserveWithoutModel(TranslationRequest request, MachineProtectedTranslationText plan) =>
         IsSimplifiedChinese(request.SourceLanguage)
-        || LocalLmtLanguage.Normalize(request.SourceLanguage) != "Japanese" && IsPredominantlyChinese(request.OcrText)
+        || plan.HasTargetScriptLiterals && !plan.Segments.Any(segment => segment.ShouldTranslate)
         || CommitIdentifierPattern.IsMatch(request.OcrText.Trim())
         || request.TextKind is TranslationTextKind.IdentityMetadata
             or TranslationTextKind.Hashtag
             or TranslationTextKind.BrandOrIdentifier
         || request.TextKind == TranslationTextKind.UiControl
             && SocialCounterPattern.IsMatch(request.OcrText.Trim());
-
-    private static bool IsPredominantlyChinese(string text)
-    {
-        var hanCount = text.Count(static character => character is >= '\u3400' and <= '\u4DBF'
-            or >= '\u4E00' and <= '\u9FFF' or >= '\uF900' and <= '\uFAFF');
-        if (hanCount == 0 || text.Any(c => c is >= '\u3040' and <= '\u30ff' or >= '\uff66' and <= '\uff9d')) return false;
-        // Count English words rather than letters: technical names should not
-        // turn a Chinese sentence into English source just because they are long.
-        var englishWords = Regex.Matches(text, @"[A-Za-z]+(?:['-][A-Za-z]+)*").Count;
-        return hanCount >= englishWords;
-    }
 
     private static bool IsEnglish(string value) =>
         value.Equals("auto", StringComparison.OrdinalIgnoreCase)

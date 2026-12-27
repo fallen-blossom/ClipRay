@@ -32,6 +32,7 @@ internal interface IRecordingEnvironment
     bool CopyFile(string path);
     MediaCopyOutcome CopyFileWithOutcome(string path) => new(CopyFile(path) ? ClipboardPublicationState.Persisted : ClipboardPublicationState.NotPublished);
     void Notify(string message);
+    void NotifyRecordingStarted(string language) => Notify(AppInterfaceLanguage.Text(language, "正在录屏", "Recording"));
     Task DispatchAsync(Action action);
 }
 
@@ -118,7 +119,7 @@ internal sealed class RecordingApplicationController(IRecordingEnvironment envir
             CheckStartupDelivery();
             run.Started = true;
             started();
-            environment.Notify(Text(options,"正在录屏","Recording"));
+            environment.NotifyRecordingStarted(options.InterfaceLanguage);
             return true;
         }
         catch (Exception error)

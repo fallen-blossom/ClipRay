@@ -63,12 +63,91 @@ internal static class DeliveryPhaseTests
                 Check(delivered.State == state && clipboard.Calls == 1 && File.Exists(video), "Recording delivery lost the phase, retried Set, or removed the file");
             }
             RecordingFailureRecoveryIsReachable(temp.Root);
+            VerifyFileActions(temp.Root, bitmap);
             RenderFailureKeepsCanvas();
             Console.WriteLine("PASS delivery-phases/publication-render-recovery");
             return 0;
         }
         catch (Exception error) { Console.Error.WriteLine("FAIL delivery-phases: " + error); return 1; }
         finally { SynchronizationContext.SetSynchronizationContext(previous); System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = autoInstall; }
+    }
+
+    private static void VerifyFileActions(string root, Bitmap bitmap)
+    {
+        static void Click(System.Windows.Controls.Button button) =>
+            button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+        foreach (var language in new[] { "zh-CN", "en" })
+        {
+            var path = Path.Combine(root, $"演示, clip & {language}.mp4");
+            var clipboard = new RecordingClipboard(ClipboardPublicationState.Persisted);
+            var preview = new RecordingPreviewWindow(path, clipboard, false, true, language, new NoRecordingPlayback());
+            var actions = BackgroundTask3LifetimeTests.Field<StackPanel>(preview, "_transportActions");
+            var buttons = ((WrapPanel)actions.Children[0]).Children.OfType<System.Windows.Controls.Button>().ToArray();
+            var copy = buttons.Single(x => x.Name == "CopyRecordingPath");
+            var locate = buttons.Single(x => x.Name == "LocateRecording");
+            var attempts = 0;
+            var requests = 0;
+            string? copiedPath = null;
+            preview.PublishPath = text =>
+            {
+                attempts++;
+                if (attempts <= 3) throw new System.Runtime.InteropServices.COMException("Busy");
+                copiedPath = text;
+            };
+            preview.LocateFile = (item, _) =>
+            {
+                requests++;
+                Check(item.Path == path && item.IsCurrent, "Preview located a different video");
+                return Task.FromResult(SavedCaptureLocationResult.SelectionUnconfirmed);
+            };
+            try
+            {
+                Click(copy); Click(locate);
+                Check(attempts == 0 && requests == 0 && !actions.IsEnabled, "Pending output accepted an action");
+                File.WriteAllBytes(path, [1, 2, 3]);
+                preview.AttachMedia(false);
+                Check(actions.IsEnabled && (string)copy.Content == (language == "en" ? "Copy file path" : "复制文件路径"),
+                    "Final output path command unavailable");
+                var content = (FrameworkElement)preview.Content;
+                content.Measure(new System.Windows.Size(486, 310));
+                content.Arrange(new Rect(0, 0, 486, 310));
+                Check(buttons.All(x => x.ActualWidth > 0 && x.TranslatePoint(new System.Windows.Point(x.ActualWidth, 0), content).X <= 486),
+                    "Narrow window clipped a video action");
+                Click(locate);
+                Check(requests == 1 && preview.Status.Contains(language == "en" ? "unconfirmed" : "未确认"), "Unconfirmed selection misreported");
+                Click(copy);
+                Check(attempts == 3 && copiedPath is null && preview.Status.Contains(language == "en" ? "Try again" : "重试"), "Busy clipboard failed silently");
+                Click(copy);
+                Check(copiedPath == path && clipboard.Calls == 0, "Plain path action copied a file or changed the path");
+                Click(buttons[1]);
+                Check(clipboard.Calls == 1 && attempts == 4, "File copy no longer works independently");
+                File.AppendAllText(path, "replacement");
+                Click(copy); Click(buttons[1]);
+                Check(attempts == 4 && clipboard.Calls == 1, "Replaced file was copied");
+                preview.Fail("synthetic");
+                Click(locate); Click(copy);
+                Check(requests == 1 && attempts == 4, "A failed recording accepted file actions");
+            }
+            finally { preview.Close(); }
+
+            var png = Path.Combine(root, $"{language} synthetic.png");
+            bitmap.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+            var scroll = new ScrollCaptureResultWindow(bitmap, ScrollCaptureStopReason.CompletedByUser, png, false,
+                interfaceLanguage: language);
+            try
+            {
+                var selected = false;
+                scroll.LocateFile = (item, _) =>
+                {
+                    selected = item.Path == png && item.IsCurrent;
+                    return Task.FromResult(SavedCaptureLocationResult.Selected);
+                };
+                var toolbar = (StackPanel)((DockPanel)scroll.Content).Children[0];
+                Click((System.Windows.Controls.Button)toolbar.Children[4]);
+                Check(scroll.LastLocationOperation.IsCompletedSuccessfully && selected, "Long capture did not locate its own PNG");
+            }
+            finally { scroll.Close(); }
+        }
     }
 
     private static void RecordingFailureRecoveryIsReachable(string root)

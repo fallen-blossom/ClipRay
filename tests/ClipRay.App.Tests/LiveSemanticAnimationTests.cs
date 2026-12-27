@@ -11,6 +11,44 @@ internal static class LiveSemanticAnimationTests
     {
         VerifySegmentedVideo(changeTextDuringWorker: false);
         VerifySegmentedVideo(changeTextDuringWorker: true);
+        ChangedSuffixCannotResurfaceAsReadingText();
+    }
+
+    private static void ChangedSuffixCannotResurfaceAsReadingText()
+    {
+        using var before = new Bitmap(100, 70);
+        using var after = new Bitmap(before);
+        // The suffix extends beyond A's old source and patch. Its old local
+        // hash is still exact. The latest OCR also missed a stable sibling.
+        after.SetPixel(54, 20, Color.White);
+        var source = new LiveTranslationPixelSnapshot(before);
+        var current = new LiveTranslationPixelSnapshot(after);
+        var first = Item("A", "译A", 10);
+        var sibling = Item("C", "译C", 40);
+        var siblingRegion = sibling.Region with { Id = "r1" };
+        var siblingItem = sibling.Item with { SourceRegion = siblingRegion };
+        var frame = new LiveTranslationFrame("Machine", "completed", [first.Item, siblingItem])
+        {
+            SourceRegions = [first.Region, siblingRegion],
+            ReadingCandidates = [new(first.Region, "译A"), new(siblingRegion, "译C")],
+            ExpectedLayoutCount = 2,
+        };
+        var wider = new PixelRect(10, 10, 46, 20);
+        var updated = new OcrTextBlock("AB", wider, [new OcrWord("AB", wider)]);
+        var evidence = LiveTranslationSemanticEvidence.FromRecognition(
+            new OcrRecognitionResult(true, [updated], "completed"), after)!;
+        var candidate = LiveTranslationRegionWitness.Create(source, frame.LayoutItems);
+        var commit = LiveTranslationViewportCommitPolicy.Commit(source, current, frame.SourceRegions,
+            candidate, frame, latestEvidence: evidence);
+        if (commit.ResultState != LiveTranslationViewportResultState.AcceptablePartial
+            || commit.Witness.Count != 1 || commit.Witness.Items[0].Text != "译C"
+            || commit.ReadingWitness.Count != 0)
+            throw new Exception("The changed word survived in the overlay or reading list, or a stable sibling was lost.");
+
+        var readingOnly = LiveTranslationViewportCommitPolicy.Commit(source, current, frame.SourceRegions,
+            LiveTranslationRegionWitness.Empty, frame with { LayoutItems = [] }, latestEvidence: evidence);
+        if (readingOnly.ReadingWitness.Count != 1 || readingOnly.ReadingWitness.Items[0].Text != "译C")
+            throw new Exception("Reading text did not follow per-region source changes.");
     }
 
     public static void OcrBoundaryJitterNeedsExactPixelEvidence()
@@ -247,6 +285,50 @@ internal static class LiveSemanticAnimationTests
                 + $"translated={string.Join(',', translated)}, published={string.Join(',', published)}, "
                 + $"ocr={ocrCalls}, earlyInvalidations={invalidationsBeforeChange}, "
                 + $"elapsed={replacementAt - changedAt}.");
+
+        SlowFirstVerificationRechecksTheNewestCapture(changeSource: false);
+        SlowFirstVerificationRechecksTheNewestCapture(changeSource: true);
+    }
+
+    private static void SlowFirstVerificationRechecksTheNewestCapture(bool changeSource)
+    {
+        var phase = 0;
+        var captures = 0;
+        var checks = 0;
+        var translated = new List<string>();
+        var published = new List<string>();
+        using var session = new LiveTranslationSession(new Rectangle(0, 0, 100, 70), _ =>
+        {
+            var image = new Bitmap(100, 70);
+            image.SetPixel(2, 2, Volatile.Read(ref phase) == 0 ? Color.Red : Color.Blue);
+            image.SetPixel(30, 25, Color.FromArgb(30 + ++captures % 180, 60, 90));
+            return image;
+        }, (image, _) =>
+        {
+            var text = ReadSource(image);
+            translated.Add(text);
+            return Task.FromResult(Frame(text));
+        }, TranslationRouteKind.Machine, validateLayoutRegions: true,
+        verifySource: async (image, token) =>
+        {
+            var text = ReadSource(image);
+            if (Interlocked.Increment(ref checks) == 1)
+            {
+                await Task.Delay(450, token);
+                if (changeSource) Interlocked.Exchange(ref phase, 1);
+            }
+            return Ocr(text);
+        }, scheduleRegions: true);
+        session.FrameReady += (_, args) =>
+        {
+            published.AddRange(args.Frame.LayoutItems.Select(item => item.Text));
+            session.Stop();
+        };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        session.StartAsync(timeout.Token).GetAwaiter().GetResult();
+        if (checks < 2 || !translated.SequenceEqual(changeSource ? ["A", "B"] : ["A"])
+            || !published.SequenceEqual([changeSource ? "译B" : "译A"]))
+            throw new Exception("A slow OCR observation caused duplicate translation or certified a newer capture.");
     }
 
     public static void OldWorkerCannotPublishAfterTextChanges()

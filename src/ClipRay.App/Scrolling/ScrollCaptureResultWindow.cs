@@ -1,5 +1,4 @@
 using System.Drawing;
-using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Automation;
@@ -21,6 +20,12 @@ public sealed class ScrollCaptureResultWindow : Window
     private readonly double _sourceWidth;
     private readonly TextBlock _saveStatus = new() { Foreground = System.Windows.Media.Brushes.LightGray, Margin = new Thickness(10, 6, 10, 4), TextTrimming = TextTrimming.CharacterEllipsis, TextWrapping = TextWrapping.Wrap, MaxHeight = 96 };
     private readonly string _savedPath;
+    private readonly SavedCaptureTarget? _target;
+    private readonly CancellationTokenSource _locationLifetime = new();
+    private long _statusVersion;
+    internal Func<SavedCaptureTarget, CancellationToken, Task<SavedCaptureLocationResult>> LocateFile { get; set; }
+        = (target, token) => target.LocateAsync(token);
+    internal Task LastLocationOperation { get; private set; } = Task.CompletedTask;
     private readonly Func<bool>? _copyAgain;
     private readonly Func<Func<bool>, Task<bool>>? _copyAgainAsync;
     private readonly Func<Func<bool>, Task<MediaCopyOutcome>>? _copyAgainWithOutcomeAsync;
@@ -41,10 +46,11 @@ public sealed class ScrollCaptureResultWindow : Window
         _language = AppInterfaceLanguage.Normalize(interfaceLanguage);
         ArgumentNullException.ThrowIfNull(bitmap);
         _savedPath = Path.GetFullPath(savedPath ?? throw new ArgumentNullException(nameof(savedPath)));
+        _target = SavedCaptureTarget.FromFile(_savedPath);
         _copyAgain = copyAgain;
         _copyAgainAsync = copyAgainAsync;
         _copyAgainWithOutcomeAsync = copyAgainWithOutcomeAsync;
-        Closed += (_, _) => _closed = true;
+        Closed += (_, _) => { _closed = true; _locationLifetime.Cancel(); _locationLifetime.Dispose(); };
         Title = reason is ScrollCaptureStopReason.EndOfScroll or ScrollCaptureStopReason.CompletedByUser
             ? T("长截图结果", "Scrolling capture result") : T("长截图部分结果", "Partial scrolling capture");
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -126,13 +132,25 @@ public sealed class ScrollCaptureResultWindow : Window
 
     private void ShowInFolder()
     {
-        try { Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{_savedPath}\"") { UseShellExecute = true }); }
-        catch
+        if (_closed || !LastLocationOperation.IsCompleted) return;
+        LastLocationOperation = ShowInFolderAsync(++_statusVersion);
+    }
+
+    private async Task ShowInFolderAsync(long version)
+    {
+        var result = _target is { } target ? await LocateFile(target, _locationLifetime.Token)
+            : SavedCaptureLocationResult.FileUnavailable;
+        if (_closed || version != _statusVersion || result == SavedCaptureLocationResult.Superseded) return;
+        _saveStatus.Text = (result switch
         {
-            _saveStatus.Text = T("PNG 已保存，但文件夹未能打开；可按显示路径手动查找。", "PNG is saved, but the folder could not be opened. Use the displayed path to find it.") + "\n" + _savedPath;
-            _saveStatus.ToolTip = _saveStatus.Text;
-            _saveStatus.Foreground = System.Windows.Media.Brushes.OrangeRed;
-        }
+            SavedCaptureLocationResult.Selected => T("已在文件管理器中选中。", "Selected in File Explorer."),
+            SavedCaptureLocationResult.FileUnavailable => T("文件已移动、更新或不可用。", "The file has moved, changed, or is unavailable."),
+            SavedCaptureLocationResult.SelectionUnconfirmed => T("未确认文件已选中，请核对路径。", "Selection unconfirmed. Check the path."),
+            _ => T("无法打开文件夹，请按路径查找。", "Could not open the folder. Check the path.")
+        }) + "\n" + _savedPath;
+        _saveStatus.ToolTip = _saveStatus.Text;
+        _saveStatus.Foreground = result == SavedCaptureLocationResult.Selected
+            ? System.Windows.Media.Brushes.LightGreen : System.Windows.Media.Brushes.OrangeRed;
     }
 
     private void CopyAgain()
@@ -143,6 +161,7 @@ public sealed class ScrollCaptureResultWindow : Window
 
     private async Task CopyAgainCoreAsync()
     {
+        var version = ++_statusVersion;
         _copyPending = true;
         var copied = false;
         var persistenceConfirmed = true;
@@ -162,12 +181,12 @@ public sealed class ScrollCaptureResultWindow : Window
         }
         catch { }
         finally { _copyPending = false; if (!_closed) _copyButton.IsEnabled = true; }
-        if (_closed) return;
+        if (_closed || version != _statusVersion) return;
         _saveStatus.Text = copied && !persistenceConfirmed
             ? SavedStatus(_language, true, true, false) + "\n" + _savedPath
             : copied ? T($"已重新复制：\n{_savedPath}", $"Copied again:\n{_savedPath}") : T($"复制未完成：\n{_savedPath}", $"Copy did not complete:\n{_savedPath}");
         _saveStatus.ToolTip = _saveStatus.Text;
-        _saveStatus.Foreground = copied && persistenceConfirmed ? System.Windows.Media.Brushes.LightGreen : System.Windows.Media.Brushes.OrangeRed;
+        _saveStatus.Foreground = copied ? System.Windows.Media.Brushes.LightGreen : System.Windows.Media.Brushes.OrangeRed;
     }
 
     private System.Windows.Controls.Button CreateToolbarButton(ToolbarIconKind icon, string label, Action action, ToolbarIconTone tone = ToolbarIconTone.Primary)

@@ -426,6 +426,40 @@ internal static class InterfaceLanguageTests
         }
     }
 
+    internal static void VerifyPrimaryShortcut()
+    {
+        var initial = AppSettings.CreateDefault(Path.GetTempPath(), "zh-CN") with { InterfaceLanguageFollowsWindows = false };
+        var memory = new MemoryStore();
+        var window = new SettingsWindow(initial, null, new SettingsApplyCoordinator(memory, new NoStartup(), "test.exe"),
+            new EmptyVault(), () => throw new Exception("Unexpected provider access"),
+            (_, _) => throw new Exception("Unexpected translation"), DeepSeekCostSummary.Empty(DateTimeOffset.UtcNow),
+            () => DeepSeekCostSummary.Empty(DateTimeOffset.UtcNow), () => throw new Exception("Unexpected reset"),
+            () => new(CleanupScheduleRegistrationState.Missing), () => false);
+        window.DraftDecision = () => SettingsDraftCloseChoice.Discard;
+        try
+        {
+            var hotkey = (DependencyObject)window.FindName("RegionHotkeyBox");
+            var ordinary = (DependencyObject)window.FindName("LocalTrialInputBox");
+            var key = System.Windows.Input.Key.S;
+            var ctrl = System.Windows.Input.ModifierKeys.Control;
+            if (window.ShouldRunPrimaryShortcut(hotkey, key, ctrl)
+                || !window.ShouldRunPrimaryShortcut(ordinary, key, ctrl)
+                || window.ShouldRunPrimaryShortcut(ordinary, key, ctrl | System.Windows.Input.ModifierKeys.Shift)
+                || window.ShouldRunPrimaryShortcut(ordinary, System.Windows.Input.Key.A, ctrl))
+                throw new Exception("The setting editor intercepted a shortcut or failed to route Ctrl+S.");
+            var refresh = (Button)window.FindName("RefreshSettingsButton");
+            var save = (Button)window.FindName("SaveSettingsButton");
+            if (!refresh.IsEnabled || save.IsEnabled || refresh.Content?.ToString() != "刷新状态")
+                throw new Exception("Unexpected initial refresh action.");
+            ((CheckBox)window.FindName("CopyToClipboardBox")).IsChecked = !initial.CopyToClipboard;
+            if (refresh.IsEnabled || !save.IsEnabled) throw new Exception("Save not available for draft.");
+            save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (memory.Saved is null || memory.Saved.CopyToClipboard == initial.CopyToClipboard || !refresh.IsEnabled)
+                throw new Exception("Saving the draft did not restore refresh.");
+        }
+        finally { window.Close(); }
+    }
+
     private static void VerifyTestSaveFlow(AppSettings initial)
     {
         var memory = new MemoryStore { Fail = true }; var calls = 0; var cloudCalls = 0;

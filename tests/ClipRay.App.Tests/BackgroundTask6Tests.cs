@@ -57,6 +57,7 @@ internal static partial class BackgroundTask6Tests
         ("app-quick", ActualQuickCaptureOutcomes),
         ("app-region", ActualRegionDelivery),
         ("overlay-owner", ActualOverlayOwnsAsyncBitmap),
+        ("long-capture-admission", RejectedLongCaptureKeepsSelectionReady),
         ("app-cost", ActualAppCostFailureKeepsText),
         ("output-exit", OutputSaveExitOwnership),
         ("recovery-exit", RecoveryExitOwnership),

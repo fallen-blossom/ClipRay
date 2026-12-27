@@ -190,21 +190,44 @@ internal sealed class PpOcrRuntime : IOcrRuntime, IOcrWarmup, IDisposable
     }
 }
 
-internal sealed class FastFirstOcrRuntime(IOcrRuntime fast, IOcrRuntime fallback) : IOcrRuntime, IOcrWarmup, IDisposable, IAsyncDisposable
+internal sealed class FastFirstOcrRuntime(IOcrRuntime fast, IOcrRuntime fallback, bool reviewPartial = true,
+    Action<OcrRuntimeStageTrace>? observe = null, IOcrRuntime? compactReview = null)
+    : IOcrRuntime, IOcrWarmup, IDisposable, IAsyncDisposable
 {
     public async Task<IReadOnlyList<OcrWord>> RecognizeAsync(Bitmap bitmap, CancellationToken cancellationToken)
     {
         IReadOnlyList<OcrWord> words = [];
+        var primaryCompleted = false;
         try
         {
             words = await fast.RecognizeAsync(bitmap, cancellationToken).ConfigureAwait(false);
-            if (!OcrQualityPolicy.NeedsReview(words, bitmap.Width, bitmap.Height)) return words;
+            primaryCompleted = true;
+            if (words.Count > 0 && (!reviewPartial || !OcrQualityPolicy.NeedsReview(words, bitmap.Width, bitmap.Height)
+                && (compactReview is null || !OcrRegionalReview.SuspectedShortNumbers(words).Any())))
+                return words;
         }
         catch (OperationCanceledException) { throw; }
         catch { }
-        try { return OcrQualityPolicy.Choose(words, await fallback.RecognizeAsync(bitmap, cancellationToken).ConfigureAwait(false)); }
+        var reviewStart = Stopwatch.GetTimestamp();
+        var fallbackWork = new OcrRegionalReview.FallbackWork();
+        try
+        {
+            if (words.Count == 0)
+                return await fallback.RecognizeAsync(bitmap, cancellationToken).ConfigureAwait(false);
+            return await OcrRegionalReview.ReviewAsync(bitmap, words, fallback, cancellationToken,
+                fallbackWork, compactReview).ConfigureAwait(false);
+        }
         catch (OperationCanceledException) { throw; }
-        catch when (words.Count > 0) { return words; }
+        catch when (words.Count > 0 || (!reviewPartial && primaryCompleted)) { return words; }
+        finally
+        {
+            observe?.Invoke(new(words.Count == 0 ? "full-image-fallback" : "regional-review",
+                Stopwatch.GetElapsedTime(reviewStart).TotalMilliseconds)
+            {
+                RegionalFallbackCalls = fallbackWork.Calls,
+                RegionalFallbackCropPixels = fallbackWork.CropPixels,
+            });
+        }
     }
 
     public void Dispose()

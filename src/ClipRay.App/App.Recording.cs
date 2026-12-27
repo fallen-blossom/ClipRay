@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Windows;
+using System.Windows.Interop;
 using ClipRay.App.Recording;
 using ClipRay.App.Capture;
 using Forms = System.Windows.Forms;
@@ -60,12 +61,22 @@ public partial class App
                 if (!interactive)
                 {
                     if (app._stopRecordingMenuItem is not null) app._stopRecordingMenuItem.Enabled = border.IsCaptureSafe;
+                    if (border.IsCaptureSafe) app.WatchCaptureControls(border, region, protectedInitially: false);
                     return new Feedback(app,border,null,border.IsCaptureSafe);
                 }
                 control = new(region,app._settings?.InterfaceLanguage ?? "zh-CN");
-                control.StopRequested += (_,_) => stop(); control.Show();
+                control.StopRequested += (_,_) => stop();
+                if (app._controlWindows.Count != 0)
+                {
+                    // An existing capture is already acquiring pixels while this
+                    // strip is being placed, so verify exclusion before showing it.
+                    _ = new WindowInteropHelper(control).EnsureHandle();
+                    if (!control.AffinityApplied) return new Feedback(app, border, control, ready: false);
+                }
+                control.Show();
                 var outside = control.PlaceOutside(region);
                 var ready = RecordingControlReadiness.CanStart(border.IsCaptureSafe,control.AffinityApplied,outside);
+                if (ready) app.WatchCaptureControls(control, region, control.AffinityApplied);
                 if (app._stopRecordingMenuItem is not null) app._stopRecordingMenuItem.Enabled = ready;
                 return new Feedback(app,border,control,ready);
             }
@@ -101,6 +112,7 @@ public partial class App
         public bool CopyFile(string path) => CopyFileWithOutcome(path).Copied;
         public MediaCopyOutcome CopyFileWithOutcome(string path) => RecordingResultDelivery.CopyFileWithOutcome(path,new WindowsRecordingFileClipboard());
         public void Notify(string message) => app.SetTrayTooltip("ClipRay | " + message);
+        public void NotifyRecordingStarted(string language) => Notify(app.RecordingStartedText(language));
         public Task DispatchAsync(Action action) => app.Dispatcher.CheckAccess() ? Invoke(action) : app.Dispatcher.InvokeAsync(action).Task;
         private static Task Invoke(Action action) { action(); return Task.CompletedTask; }
     }

@@ -9,7 +9,8 @@ public static class ScrollCapturePlacementPolicy
     public static ScrollCapturePlacement? Place(Rectangle region, Size controlSize, IReadOnlyList<Rectangle> workAreas)
     {
         var area = workAreas.FirstOrDefault(work => work.IntersectsWith(region));
-        if (area.IsEmpty) return null;
+        if (area.IsEmpty || controlSize.Width <= 0 || controlSize.Height <= 0
+            || controlSize.Width > area.Width || controlSize.Height > area.Height) return null;
         var candidates = new[]
         {
             new Rectangle(region.Right + 12, region.Top, controlSize.Width, controlSize.Height),
@@ -28,7 +29,8 @@ public static class ScrollCapturePlacementPolicy
     public static ScrollCapturePlacement? PlaceToolbar(Rectangle region, Size controlSize, IReadOnlyList<Rectangle> workAreas)
     {
         var area = workAreas.FirstOrDefault(work => work.IntersectsWith(region));
-        if (area.IsEmpty) return null;
+        if (area.IsEmpty || controlSize.Width <= 0 || controlSize.Height <= 0
+            || controlSize.Width > area.Width || controlSize.Height > area.Height) return null;
         var candidates = new[]
         {
             new Rectangle(region.Left, region.Bottom + 8, controlSize.Width, controlSize.Height),

@@ -728,7 +728,8 @@ internal static partial class Program
             stages.Add,
             CancellationToken.None).GetAwaiter().GetResult();
 
-        Equal(true, stages.SequenceEqual([TranslationPipelineStage.Ocr, TranslationPipelineStage.Translation]));
+        Equal(true, stages.SequenceEqual(
+            [TranslationPipelineStage.Ocr, TranslationPipelineStage.Scope, TranslationPipelineStage.Translation, TranslationPipelineStage.Layout]));
     }
 
     private static void ReportsTranslationPipelineStageTimingsWithoutText()
@@ -781,7 +782,7 @@ internal static partial class Program
         var source = File.ReadAllText(Path.Combine(workspace, "src", "ClipRay.App", "App.xaml.cs"));
 
         Equal(true, source.Contains("new JsonlTranslationRunLogWriter(_paths.DiagnosticsRoot)", StringComparison.Ordinal));
-        Equal(true, source.Contains("翻译失败，未显示任何私密诊断。", StringComparison.Ordinal));
+        Equal(true, source.Contains("翻译未完成，可以重试当前选区。", StringComparison.Ordinal));
     }
 
     private static void MachineTimeoutDoesNotRetryEverySegment()
@@ -1171,7 +1172,10 @@ internal static partial class Program
 
         Equal(true, source.Contains("_liveTranslationStartup", StringComparison.Ordinal));
         Equal(true, productionBlock.Contains("_liveTranslationStartup is not null", StringComparison.Ordinal));
-        Equal(true, productionBlock.Contains("startup.Token", StringComparison.Ordinal));
+        Equal(true, productionBlock.Contains("PrepareLiveCaptureAsync(operation,", StringComparison.Ordinal));
+        // The same operation now owns selection, warmup and capture. Exercise
+        // Stop at each await, including a factory which completes after Stop.
+        Task.Run(BackgroundTask3LifetimeTests.EntryStopAtEveryAwait).GetAwaiter().GetResult();
         Equal(true, productionBlock.Contains("catch (OperationCanceledException)", StringComparison.Ordinal));
         Equal(true, productionBlock.Contains("screenCapture.DisposeAsync", StringComparison.Ordinal));
     }
@@ -1341,6 +1345,7 @@ internal static partial class Program
             CancellationToken.None).GetAwaiter().GetResult();
 
         Equal(TranslationSemanticOutcome.IntentionallyPreserved, outcome.Results[0].SemanticOutcome);
+        Equal(1, outcome.AttemptedCount);
         Equal(0, outcome.RecoveredCount);
         Equal(0, outcome.FailedCount);
         Equal(true, outcome.Diagnostics.Any(static item => item.Code == "machine-fallback-preserved"));
@@ -1612,7 +1617,8 @@ internal static partial class Program
         var appSource = File.ReadAllText(Path.Combine(workspace, "src", "ClipRay.App", "App.xaml.cs"));
         Equal(true, appSource.Contains("_ = EnsureMachineTranslationWarmup();", StringComparison.Ordinal));
         Equal(true, appSource.Contains("LiveWarmupFactory ?? WarmLiveRouteAsync", StringComparison.Ordinal));
-        Equal(true, appSource.Contains("? EnsureMachineTranslationWarmup() : WarmOcrAsync", StringComparison.Ordinal));
+        // Exercise both real warmup branches. Machine also checks bundled files before warmup.
+        BackgroundTask3LifetimeTests.CloudSkipsMachineWarmup();
         MachineStartupBudgetTests.CoordinatorWaitsForWarmup();
         MachineLiveStartupEntryTests.Run();
     }
@@ -1706,11 +1712,11 @@ internal static partial class Program
         var start = source.IndexOf("private async Task<TranslationResult> TranslateUsingRouteAsync", StringComparison.Ordinal);
         var end = source.IndexOf("private TranslationRouteKind ResolveConfiguredTranslationRoute", start, StringComparison.Ordinal);
         var method = source[start..end];
-        var localResult = method.IndexOf("result = await GetLocalTranslationProvider().TranslateAsync", StringComparison.Ordinal);
-        var fallback = method.IndexOf("MachineTranslationFallbackEnabled", StringComparison.Ordinal);
+        var localResult = method.IndexOf("result = await services.Local!.TranslateAsync", StringComparison.Ordinal);
+        var fallback = method.IndexOf("if (!result.IsSuccess && settings.MachineTranslationFallbackEnabled)", StringComparison.Ordinal);
 
         Equal(true, localResult >= 0 && fallback > localResult);
-        Equal(false, method[..Math.Max(0, fallback)].Contains("return await GetLocalTranslationProvider", StringComparison.Ordinal));
+        Equal(true, method[fallback..].Contains("services.Machine!.TranslateManyAsync", StringComparison.Ordinal));
     }
 
     private static void ExplainsVisualTranslationProgress()
@@ -1718,10 +1724,10 @@ internal static partial class Program
         var workspace = WorkspaceLocator.Find(AppContext.BaseDirectory);
         var source = File.ReadAllText(Path.Combine(workspace, "src", "ClipRay.App", "App.xaml.cs"));
 
-        Equal(true, source.Contains("正在识别图片文字（本地 PP-OCR）", StringComparison.Ordinal));
+        Equal(true, source.Contains("正在识别图片文字", StringComparison.Ordinal));
         Equal(true, source.Contains("HasActiveSession", StringComparison.Ordinal));
-        Equal(true, source.Contains("首次加载或卸载后重新加载可能需要较长时间", StringComparison.Ordinal));
-        Equal(true, source.Contains("正在使用已加载的本地模型翻译", StringComparison.Ordinal));
+        Equal(true, source.Contains("正在加载本地模型", StringComparison.Ordinal));
+        Equal(true, source.Contains("正在使用本地模型翻译", StringComparison.Ordinal));
     }
 
     private static void ClassifiesSharedApplicationLayoutMergeFailure()
@@ -1806,7 +1812,8 @@ internal static partial class Program
         var end = source.IndexOf("private async void HandleTextExtractionRequested", start, StringComparison.Ordinal);
         var method = source[start..end];
 
-        Equal(true, method.Contains("_translationOrchestrator.ExecuteAsync", StringComparison.Ordinal));
+        Equal(true, method.Contains("new TranslationApplicationOrchestrator(RecognizeVisualAsync", StringComparison.Ordinal));
+        Equal(true, method.Contains("orchestrator.ExecuteAsync", StringComparison.Ordinal));
         Equal(false, method.Contains("VisualTranslationRequestFactory.Create", StringComparison.Ordinal));
         Equal(false, method.Contains("InPlaceLayoutService.BuildRegions", StringComparison.Ordinal));
     }
@@ -3374,12 +3381,15 @@ internal static partial class Program
         Equal(true, xaml.Contains("PreviewKeyDown=\"SettingsWindow_PreviewKeyDown\"", StringComparison.Ordinal));
         Equal(true, source.Contains("private bool TryApplyCurrentSettings()", StringComparison.Ordinal));
         Equal(true, source.Contains("Apply_Click(object sender, RoutedEventArgs e) => ExecutePrimaryAction();", StringComparison.Ordinal));
-        Equal(true, source.Contains("Keyboard.Modifiers != ModifierKeys.Control", StringComparison.Ordinal));
-        Equal(true, source.Contains("ExecutePrimaryAction();", StringComparison.Ordinal));
+        var keyHandler = source[source.IndexOf("private void SettingsWindow_PreviewKeyDown", StringComparison.Ordinal)..];
+        keyHandler = keyHandler[..keyHandler.IndexOf("\n    }", StringComparison.Ordinal)];
+        Equal(true, keyHandler.Contains("ShouldRunPrimaryShortcut(", StringComparison.Ordinal));
+        Equal(true, keyHandler.Contains("ExecutePrimaryAction();", StringComparison.Ordinal));
+        InterfaceLanguageTests.VerifyPrimaryShortcut();
         Equal(true, source.Contains("BuildDraftFingerprint", StringComparison.Ordinal));
         Equal(true, source.Contains("SettingsPrimaryAction.Refresh", StringComparison.Ordinal));
         Equal(true, xaml.Contains("x:Key=\"RefreshButton\"", StringComparison.Ordinal));
-        Equal(true, xaml.Contains("Content=\"立即刷新\"", StringComparison.Ordinal));
+        Equal(true, xaml.Contains("Click=\"RefreshStatus_Click\"", StringComparison.Ordinal));
     }
 
     private static void RequiresTwoConfirmationsBeforeDeletingALocalCredential()
@@ -3789,12 +3799,8 @@ internal static partial class Program
         var overlaySource = File.ReadAllText(Path.Combine(workspace, "src", "ClipRay.App", "Overlay", "SelectionOverlayWindow.xaml.cs"));
         var controlSource = File.ReadAllText(Path.Combine(workspace, "src", "ClipRay.App", "Scrolling", "ScrollCaptureControlWindow.cs"));
 
-        Equal(true, appSource.Contains("RegisterAll(_settings!.RegionCaptureHotkey, _settings.RegionCaptureSecondaryHotkey", StringComparison.Ordinal));
-        Equal(true, appSource.Contains("RegisterAll(_settings.CurrentScreenHotkey, _settings.CurrentScreenSecondaryHotkey", StringComparison.Ordinal));
-        Equal(true, appSource.Contains("RegisterAll(_settings.VirtualDesktopHotkey, _settings.VirtualDesktopSecondaryHotkey", StringComparison.Ordinal));
-        Equal(true, appSource.Contains("RegisterAll(_settings.StartRecordingHotkey, _settings.StartRecordingSecondaryHotkey", StringComparison.Ordinal));
-        Equal(true, appSource.Contains("RegisterAll(_settings.StopRecordingHotkey, _settings.StopRecordingSecondaryHotkey", StringComparison.Ordinal));
-        Equal(true, appSource.Contains("_settings.StopLongCaptureSecondaryHotkey", StringComparison.Ordinal));
+        BackgroundTask4Tests.VerifyGlobalHotkeyPairs();
+        Equal(true, appSource.Contains("secondaryStopHotkey: longCaptureSettings.StopLongCaptureSecondaryHotkey", StringComparison.Ordinal));
         Equal(true, overlaySource.Contains("StopLongCaptureSecondaryHotkey", StringComparison.Ordinal));
         Equal(true, overlaySource.Contains("ConfirmCaptureSecondaryHotkey", StringComparison.Ordinal));
         Equal(true, overlaySource.Contains("CancelCaptureSecondaryHotkey", StringComparison.Ordinal));
@@ -3802,23 +3808,14 @@ internal static partial class Program
         Equal(true, overlaySource.Contains("ModifierKeys.Control | ModifierKeys.Shift", StringComparison.Ordinal));
         Equal(true, overlaySource.Contains("RedoLastEdit();", StringComparison.Ordinal));
         Equal(true, controlSource.Contains("_secondaryStopHotkey", StringComparison.Ordinal));
-        Equal(true, overlaySource.Contains("var modifiers = HotkeyCapturePolicy.ReadCurrentModifiers();", StringComparison.Ordinal));
+        Equal(true, overlaySource.Contains("var modifiers = ReadModifiers();", StringComparison.Ordinal));
         Equal(true, controlSource.Contains("HotkeyCapturePolicy.ReadCurrentModifiers()", StringComparison.Ordinal));
     }
 
     private static void ReleasesGlobalHotkeysWhileSettingsCapturesAReplacement()
     {
-        var workspace = WorkspaceLocator.Find(AppContext.BaseDirectory);
-        var source = File.ReadAllText(Path.Combine(workspace, "src", "ClipRay.App", "App.xaml.cs"));
-        var openSettings = source.IndexOf("private void OpenSettings()", StringComparison.Ordinal);
-        var windowShow = source.IndexOf("_settingsWindow.Show();", openSettings, StringComparison.Ordinal);
-        var release = source.IndexOf("_hotkeyHost?.Dispose();", openSettings, StringComparison.Ordinal);
-        var focusChanged = source.IndexOf("_settingsWindow.HotkeyCaptureFocusChanged", openSettings, StringComparison.Ordinal);
-        var closed = source.IndexOf("_settingsWindow.Closed", openSettings, StringComparison.Ordinal);
-        var restore = source.IndexOf("RegisterHotkeys();", closed, StringComparison.Ordinal);
-
-        Equal(true, openSettings >= 0 && focusChanged > openSettings && release > focusChanged);
-        Equal(true, closed > openSettings && restore > closed);
+        BackgroundTask4Tests.VerifySettingsHotkeyFocus();
+        var source = File.ReadAllText(Path.Combine(WorkspaceLocator.Find(AppContext.BaseDirectory), "src", "ClipRay.App", "App.xaml.cs"));
         Equal(true, source.Contains("ApplySettings(settings, registerHotkeys: true);", StringComparison.Ordinal));
     }
 
@@ -3935,12 +3932,13 @@ internal static partial class Program
         var recycle = new BackgroundTask7Tests.Recycle();
         var result = new CleanupService(recycle:recycle).Execute(plan!);
 
-        Equal(true,recycle.Paths.Contains(expiredImage));
-        Equal(true,recycle.Paths.Contains(expiredRecording));
+        Equal(false,recycle.Paths.Contains(expiredImage));
+        Equal(Path.GetDirectoryName(expiredRecording)!,recycle.Paths.Single());
         Equal(true, File.Exists(expiredImage)); // Fake recycle never changes the fixture.
         Equal(true, File.Exists(expiredRecording));
-        Equal(2, result.DeletedFileCount);
-        Equal(0, result.DeletedDirectoryCount);
+        Equal(1, result.DeletedFileCount);
+        Equal(1, result.DeletedDirectoryCount);
+        Equal(true, result.Items.Any(item => item.Path == screenshots && item.Reason == "loose-outputs-retained"));
         Equal(0, result.FailedPathCount);
     }
 
@@ -3966,7 +3964,7 @@ internal static partial class Program
             settings,
             new DateTimeOffset(2026, 8, 12, 12, 0, 0, TimeSpan.Zero))!);
 
-        Equal(true,recycle.Paths.Contains(expired));
+        Equal(dated,recycle.Paths.Single());
         Equal(true, File.Exists(expired));
     }
 
@@ -3980,8 +3978,11 @@ internal static partial class Program
         Directory.CreateDirectory(recordings);
         Directory.CreateDirectory(longCaptureRecovery);
         var cutoff = new DateTime(2026, 7, 13, 12, 0, 0, DateTimeKind.Utc);
-        var boundaryImage = WriteAgedFile(screenshots, "ClipRay_120000_000.png", cutoff);
+        var day = Path.Combine(screenshots, "2026-07-13");
+        var boundaryImage = WriteAgedFile(day, "ClipRay_120000_000.png", cutoff);
+        var expiredNeighbor = WriteAgedFile(day, "ClipRay_120001_000.png", cutoff.AddMinutes(-1));
         Equal(true,new CompletedOutputStore().TryRecordSaved(boundaryImage,CleanupFileKind.CompletedImage));
+        Equal(true,new CompletedOutputStore().TryRecordSaved(expiredNeighbor,CleanupFileKind.CompletedImage));
         var incomplete = WriteAgedFile(recordings, "ClipRay-20260601-120000-000-0123456789abcdef0123456789abcdef.partial.mp4", cutoff.AddDays(-10));
         var unrelatedPng = WriteAgedFile(screenshots, "vacation.png", cutoff.AddDays(-10));
         var unrelatedMp4 = WriteAgedFile(recordings, "movie.mp4", cutoff.AddDays(-10));
@@ -3994,7 +3995,8 @@ internal static partial class Program
             CleanupRetentionDays = 30,
         };
 
-        _ = new CleanupService(recycle:new BackgroundTask7Tests.Recycle()).Execute(CleanupPlan.FromSettings(
+        var recycle = new BackgroundTask7Tests.Recycle();
+        var result = new CleanupService(recycle:recycle).Execute(CleanupPlan.FromSettings(
             settings,
             new DateTimeOffset(2026, 8, 12, 12, 0, 0, TimeSpan.Zero))!);
 
@@ -4003,9 +4005,11 @@ internal static partial class Program
         Equal(true, File.Exists(unrelatedPng));
         Equal(true, File.Exists(unrelatedMp4));
         Equal(true, File.Exists(recovery));
+        Equal(0, recycle.Paths.Count);
+        Equal(true, result.Items.Any(item => item.Path == day && item.Reason == "within-retention"));
     }
 
-    private static void DeduplicatesCleanupRootsAndRemovesOnlyEmptyDateFolders()
+    private static void DeduplicatesCleanupRootsAndRecyclesOnlyOwnedDateFolders()
     {
         using var workspace = TemporaryWorkspace.Create();
         var shared = Path.Combine(workspace.Root, "shared");
@@ -4027,13 +4031,25 @@ internal static partial class Program
         };
         var plan = CleanupPlan.FromSettings(settings, new DateTimeOffset(2026, 8, 12, 12, 0, 0, TimeSpan.Zero))!;
 
-        var result = new CleanupService(recycle:new BackgroundTask7Tests.Recycle()).Execute(plan);
+        var receiptOnly = Path.Combine(shared, "2026-06-02");
+        var missingOutput = Path.Combine(receiptOnly, "ClipRay_120000_001.png");
+        var proof = CompletedOutputStore.ReceiptPath(missingOutput);
+        Directory.CreateDirectory(Path.GetDirectoryName(proof)!);
+        File.WriteAllText(proof, System.Text.Json.JsonSerializer.Serialize(new CompletedOutputReceipt(
+            1, missingOutput, 1, new DateTime(2026, 6, 2, 0, 0, 0, DateTimeKind.Utc), new string('A',64), CleanupFileKind.CompletedImage)));
+        var unproven = Path.Combine(shared, "2026-06-03");
+        Directory.CreateDirectory(unproven);
+        var recycle = new BackgroundTask7Tests.Recycle();
+        var result = new CleanupService(recycle:recycle).Execute(plan);
 
         Equal(1, plan.Targets.Count);
         Equal(2, plan.Targets[0].FileKinds.Count);
         Equal(true, Directory.Exists(emptyDateFolder));
         Equal(true, Directory.Exists(unrelatedEmptyFolder));
         Equal(2, result.DeletedFileCount);
+        Equal(2, result.DeletedDirectoryCount);
+        Equal(true, recycle.Paths.ToHashSet().SetEquals([emptyDateFolder, receiptOnly]));
+        Equal(true, result.Items.Any(item => item.Path == unproven && item.Reason == "folder-ownership-unknown"));
     }
 
     private static void KeepsOwnedLookingFilesBelowNonDateSubdirectories()
@@ -4071,8 +4087,8 @@ internal static partial class Program
         using var workspace = TemporaryWorkspace.Create();
         var screenshots = Path.Combine(workspace.Root, "screenshots");
         Directory.CreateDirectory(screenshots);
-        var lockedPath = WriteAgedFile(screenshots, "ClipRay_120000_000.png", new DateTime(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc));
-        var removablePath = WriteAgedFile(screenshots, "ClipRay_120001_000.png", new DateTime(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc));
+        var lockedPath = WriteAgedFile(Path.Combine(screenshots, "2026-06-01"), "ClipRay_120000_000.png", new DateTime(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc));
+        var removablePath = WriteAgedFile(Path.Combine(screenshots, "2026-06-02"), "ClipRay_120001_000.png", new DateTime(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc));
         Equal(true,new CompletedOutputStore().TryRecordSaved(lockedPath,CleanupFileKind.CompletedImage));
         Equal(true,new CompletedOutputStore().TryRecordSaved(removablePath,CleanupFileKind.CompletedImage));
         var settings = AppSettings.CreateDefault(workspace.Root) with
@@ -4090,11 +4106,11 @@ internal static partial class Program
                 new DateTimeOffset(2026, 8, 12, 12, 0, 0, TimeSpan.Zero))!);
 
             Equal(true, File.Exists(lockedPath));
-            Equal(true,recycle.Paths.Contains(removablePath));
+            Equal(Path.GetDirectoryName(removablePath)!,recycle.Paths.Single());
             Equal(true, File.Exists(removablePath));
             Equal(1, result.DeletedFileCount);
             Equal(0, result.FailedPathCount);
-            Equal(true,result.Items.Any(item=>item.Path==lockedPath&&item.Status=="skipped"));
+            Equal(true,result.Items.Any(item=>item.Path==Path.GetDirectoryName(lockedPath)&&item.Status=="skipped"));
         }
     }
 
@@ -4348,13 +4364,13 @@ internal static partial class Program
         Equal("已创建", CleanupScheduleStatusFormatter.Format(
             expectedEnabled: true,
             new CleanupScheduleRegistrationStatus(CleanupScheduleRegistrationState.Registered)));
-        Equal("未创建；请保存设置重试", CleanupScheduleStatusFormatter.Format(
+        Equal("未创建，请点“修复计划”", CleanupScheduleStatusFormatter.Format(
             expectedEnabled: true,
             new CleanupScheduleRegistrationStatus(CleanupScheduleRegistrationState.Missing)));
         Equal("未启用（任务不存在）", CleanupScheduleStatusFormatter.Format(
             expectedEnabled: false,
             new CleanupScheduleRegistrationStatus(CleanupScheduleRegistrationState.Missing)));
-        Equal("配置不一致；请保存设置修复", CleanupScheduleStatusFormatter.Format(
+        Equal("配置不一致，请点“修复计划”", CleanupScheduleStatusFormatter.Format(
             expectedEnabled: true,
             new CleanupScheduleRegistrationStatus(CleanupScheduleRegistrationState.Mismatched)));
         Equal("无法读取（错误 0x80070005）", CleanupScheduleStatusFormatter.Format(
@@ -4849,23 +4865,7 @@ internal static partial class Program
             SnapDetectionMode.WindowFirst,
             Resolve(System.Windows.Input.ModifierKeys.Alt));
 
-        var workspace = WorkspaceLocator.Find(AppContext.BaseDirectory);
-        var xaml = File.ReadAllText(Path.Combine(
-            workspace,
-            "src",
-            "ClipRay.App",
-            "Overlay",
-            "SelectionOverlayWindow.xaml"));
-        var source = File.ReadAllText(Path.Combine(
-            workspace,
-            "src",
-            "ClipRay.App",
-            "Overlay",
-            "SelectionOverlayWindow.xaml.cs"));
-        Equal(true, xaml.Contains("PreviewKeyUp=\"OnPreviewKeyUp\"", StringComparison.Ordinal));
-        Equal(true, source.Contains("UpdateSnapDetectionMode(modifiers)", StringComparison.Ordinal));
-        Equal(true, source.Contains("UpdateSnapDetectionMode(HotkeyCapturePolicy.ReadCurrentModifiers())", StringComparison.Ordinal));
-        Equal(true, source.Contains("key is Key.LeftCtrl or Key.RightCtrl", StringComparison.Ordinal));
+        BackgroundTask2Tests.VerifyMomentaryCtrlSnap();
     }
 
     private static void MentionsMomentaryCtrlNestedSnapModeInSettings()
@@ -6527,8 +6527,12 @@ internal static partial class Program
         var regions = VisualTextRegionBuilder.Build([block], source);
 
         Equal(1, regions.Count);
-        Equal("Follow", regions[0].SourceText);
-        Equal(control.Bounds, regions[0].Bounds);
+        // A letter-bearing OCR word is not decoration merely because it also
+        // contains punctuation. Keep its source text/evidence until pixels can
+        // establish a graphic; the same old rule deleted the valid "¡An" prefix.
+        Equal(block.Text, regions[0].SourceText);
+        Equal(block.Bounds, regions[0].Bounds);
+        Equal(block.Text, regions[0].SourceSlots.Single().SourceBlock.Text);
     }
 
     private static void SplitsMergedTopicChipsWhileDroppingIconNoise()
@@ -7185,7 +7189,30 @@ internal static partial class Program
 
         Equal(true, source.Contains("new ScriptSupplementalOcrRuntime", StringComparison.Ordinal));
         Equal(true, source.Contains("new RapidOcrRuntime(useKoreanSupplement: true)", StringComparison.Ordinal));
-        Equal(true, source.Contains("multilingual PP-OCRv6 with Korean PP-OCRv5 supplement; Windows OCR fallback", StringComparison.Ordinal));
+        Equal(true, source.Contains("new CommonScriptOcrRuntime(includeKorean: true", StringComparison.Ordinal));
+        using var sample = CreateBitmap(200, 80, Color.White);
+        var calls = new List<string>();
+        var text = new OcrWord("Review settings", new PixelRect(20, 20, 150, 24));
+        using var runtime = OcrService.ComposeDefaultRuntime(
+            new RouteReader("shared", calls, []), new RouteReader("multilingual", calls, []),
+            new RouteReader("korean", calls, []), new RouteReader("windows", calls, [text]));
+        Equal(text, runtime.RecognizeAsync(sample, default).GetAwaiter().GetResult().Single());
+        Equal("shared,multilingual,korean,windows", string.Join(',', calls));
+        calls.Clear();
+        using var success = OcrService.ComposeDefaultRuntime(
+            new RouteReader("shared", calls, [text]), new RouteReader("multilingual", calls, []),
+            new RouteReader("korean", calls, []), new RouteReader("windows", calls, []));
+        Equal(text, success.RecognizeAsync(sample, default).GetAwaiter().GetResult().Single());
+        Equal("shared", string.Join(',', calls));
+    }
+
+    private sealed class RouteReader(string id, List<string> calls, IReadOnlyList<OcrWord> result) : IOcrRuntime
+    {
+        public Task<IReadOnlyList<OcrWord>> RecognizeAsync(Bitmap bitmap, CancellationToken token)
+        {
+            calls.Add(id);
+            return Task.FromResult(result);
+        }
     }
 
     private static void WarmsPpOcrPrimaryRuntimeBeforeFallback()
@@ -9804,7 +9831,8 @@ internal static partial class Program
         Equal(true, methodStart >= 0 && methodEnd > methodStart);
         var method = source[methodStart..methodEnd];
 
-        Equal(true, method.Contains("_translationOrchestrator.ExecuteAsync", StringComparison.Ordinal));
+        Equal(true, method.Contains("new TranslationApplicationOrchestrator(RecognizeVisualAsync", StringComparison.Ordinal));
+        Equal(true, method.Contains("orchestrator.ExecuteAsync", StringComparison.Ordinal));
         Equal(true, method.Contains("outcome.LayoutItems", StringComparison.Ordinal));
         Equal(true, method.Contains("outcome.LayoutItems.Count", StringComparison.Ordinal));
         Equal(false, method.Contains("results.FirstOrDefault", StringComparison.Ordinal));
@@ -10876,6 +10904,9 @@ internal static partial class Program
             overlay.GetType()
                 .GetMethod("ConfirmSelection", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .Invoke(overlay, null);
+            // Confirmation intentionally yields to WPF before rendering the
+            // frozen edit snapshot. Pump through that queued delivery.
+            overlay.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ContextIdle);
             return confirmed ?? throw new InvalidOperationException("The selection was not confirmed.");
         }
 
@@ -11130,7 +11161,7 @@ internal static partial class Program
         var workspace = WorkspaceLocator.Find(AppContext.BaseDirectory);
         var appSource = File.ReadAllText(Path.Combine(workspace, "src", "ClipRay.App", "App.xaml.cs"));
         var showTranslation = appSource.IndexOf("overlay.ShowTranslation(", StringComparison.Ordinal);
-        var showStatus = appSource.IndexOf("overlay.TryShowTranslationStatus(", showTranslation, StringComparison.Ordinal);
+        var showStatus = appSource.IndexOf("overlay.TryCompleteTranslationAttempt(", showTranslation, StringComparison.Ordinal);
         var toolbar = new PixelRect(90, 17, 568, 52);
         var translatedSelection = new PixelRect(60, 70, 600, 700);
         var placement = FloatingOverlayLayout.PlaceAdjacent(
@@ -11143,6 +11174,7 @@ internal static partial class Program
             forbiddenRegions: [translatedSelection]);
 
         Equal(true, showTranslation >= 0 && showStatus > showTranslation);
+        BackgroundTask2Tests.CompletedStatusSurvivesLateProgress();
         Equal(false, appSource.Contains("overlay.HideTranslationStatus();", StringComparison.Ordinal));
         Equal(true, placement.Bottom <= translatedSelection.Top
             || translatedSelection.Bottom <= placement.Top
@@ -11256,9 +11288,26 @@ internal static partial class Program
         var overlayXaml = File.ReadAllText(Path.Combine(workspace, "src", "ClipRay.App", "Overlay", "SelectionOverlayWindow.xaml"));
         var overlaySource = File.ReadAllText(Path.Combine(workspace, "src", "ClipRay.App", "Overlay", "SelectionOverlayWindow.xaml.cs"));
 
-        Equal(true, windowXaml.Contains("x:Key=\"DarkComboBoxTemplate\"", StringComparison.Ordinal));
-        Equal(true, windowXaml.Contains("x:Name=\"PART_Popup\"", StringComparison.Ordinal));
-        Equal(false, windowXaml.Contains("IsEditable=\"True\"", StringComparison.Ordinal));
+        EnsureWpfResources();
+        Equal(true, windowXaml.Contains("Fluent.Dark.xaml", StringComparison.Ordinal));
+        var window = new TranslationWindow((_, _, _) => throw new Exception("Unexpected translation."));
+        try
+        {
+            foreach (var name in new[] { "SourceLanguageBox", "TargetLanguageBox", "RouteBox" })
+            {
+                var box = (System.Windows.Controls.ComboBox)window.FindName(name);
+                box.ApplyTemplate();
+                Equal(false, box.IsEditable);
+                Equal(true, box.Items.Count > 0 && box.SelectedIndex >= 0);
+                Equal(true, box.Template.FindName("PART_Popup", box) is System.Windows.Controls.Primitives.Popup);
+                if (!System.Windows.SystemParameters.HighContrast)
+                {
+                    var brush = (System.Windows.Media.SolidColorBrush)box.FindResource("ControlFillColorDefaultBrush");
+                    Equal(true, brush.Color.R < 128 && brush.Color.G < 128 && brush.Color.B < 128);
+                }
+            }
+        }
+        finally { window.Close(); }
         Equal(true, overlayXaml.Contains("x:Key=\"DarkContextMenuStyle\"", StringComparison.Ordinal));
         Equal(true, overlayXaml.Contains("x:Key=\"DarkMenuItemStyle\"", StringComparison.Ordinal));
         Equal(true, overlaySource.Contains("FindResource(\"DarkContextMenuStyle\")", StringComparison.Ordinal));
@@ -11467,8 +11516,13 @@ internal static partial class Program
 
         Equal(true, xaml.Contains("x:Name=\"DeepSeekCostSummaryText\"", StringComparison.Ordinal));
         Equal(true, xaml.Contains("x:Name=\"DeepSeekCostPanel\"", StringComparison.Ordinal));
-        Equal(true, xaml.Contains("Foreground=\"#D9C5FF\"", StringComparison.Ordinal));
-        Equal(true, xaml.Contains("累计预估费用", StringComparison.Ordinal));
+        var summary = DeepSeekCostSummary.Empty(DateTimeOffset.UnixEpoch) with { EstimatedCny = .123m, ApiRequestCount = 2 };
+        Equal("累计预估费用 ¥0.123 · 2 次 API 请求", DeepSeekCostSummaryFormatter.Format(summary));
+        Equal("Estimated total ¥0.123 · 2 API requests", DeepSeekCostSummaryFormatter.Format(summary, "en"));
+        var costText = System.Xml.Linq.XDocument.Parse(xaml).Descendants().Single(element =>
+            element.Attributes().Any(attribute => attribute.Name.LocalName == "Name" && attribute.Value == "DeepSeekCostSummaryText"));
+        Equal("{DynamicResource TextFillColorSecondaryBrush}", costText.Attribute("Foreground")!.Value);
+        Equal(true, source.Contains("DeepSeekCostSummaryText.Text = DeepSeekCostSummaryFormatter.Format(", StringComparison.Ordinal));
         Equal(true, xaml.Contains("x:Name=\"ClearDeepSeekCostButton\"", StringComparison.Ordinal));
         Equal(true, source.Contains("DeepSeekCostSummaryFormatter.Format", StringComparison.Ordinal));
         Equal(true, source.Contains("ResetDeepSeekCost_Click", StringComparison.Ordinal));
@@ -12928,7 +12982,9 @@ internal static partial class Program
 
     private static void EnsureWpfResources()
     {
-        var application = System.Windows.Application.Current ?? new System.Windows.Application();
+        // Offscreen tests can close every window between two captures.
+        var application = System.Windows.Application.Current ?? new System.Windows.Application
+            { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
         if (!application.Resources.Contains("AppFont"))
         {
             application.Resources["AppFont"] = new System.Windows.Media.FontFamily("Segoe UI, Microsoft YaHei UI");

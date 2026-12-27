@@ -27,6 +27,8 @@ internal static class TranslationBatchTests
         SemanticStyleTests.Run(output);
         MachineLexicalStyleTests.Run();
         ParentLineErasesWordBoundaryInk();
+        CopiesPixelsWithoutChangingArgb();
+        CompactMaskMatchesMaterializedRepair();
         Console.WriteLine("TRANSLATION_BATCH_TESTS_PASSED");
         return 0;
     }
@@ -128,6 +130,46 @@ internal static class TranslationBatchTests
         Math.Max(0,Math.Min(a.Right,b.Right)-Math.Max(a.Left,b.Left))
         * Math.Max(0,Math.Min(a.Bottom,b.Bottom)-Math.Max(a.Top,b.Top));
 
+    private static void CopiesPixelsWithoutChangingArgb()
+    {
+        PixelFormat[] formats = [PixelFormat.Format24bppRgb, PixelFormat.Format32bppRgb,
+            PixelFormat.Format32bppArgb, PixelFormat.Format32bppPArgb];
+        foreach (var format in formats)
+        {
+            using var bitmap = new Bitmap(13, 9, format);
+            for (var y = 0; y < bitmap.Height; y++)
+            for (var x = 0; x < bitmap.Width; x++)
+                bitmap.SetPixel(x, y, Color.FromArgb(x % 2 == 0 ? 255 : y * 29, x * 17, y * 23, 151));
+            var crop = new Rectangle(2, 1, 9, 7);
+            var read = BitmapPixelRegion.ReadArgb(bitmap, crop);
+            for (var y = 0; y < crop.Height; y++)
+            for (var x = 0; x < crop.Width; x++)
+                Check(read[y * crop.Width + x] == bitmap.GetPixel(crop.X + x, crop.Y + y).ToArgb(),
+                    $"Bulk read changed {format} at {x},{y}.");
+        }
+    }
+
+    private static void CompactMaskMatchesMaterializedRepair()
+    {
+        using var image = new Bitmap(72, 37, PixelFormat.Format32bppPArgb);
+        for (var y = 0; y < image.Height; y++)
+        for (var x = 0; x < image.Width; x++)
+            image.SetPixel(x, y, Color.FromArgb(255, 20 + x * 3, 30 + y * 4, 90 + x));
+
+        var bounds = new PixelRect(10, 5, 49, 22);
+        var region = new VisualTextRegion("gradient", "source", [], bounds,
+            VisualTextRole.Control, VisualStructureConfidence.High);
+        using var mask = TextReplacementMask.Build(image, region, [new(31, 5, 2, 22)]);
+        var compactRepair = MaskedBackgroundRepair.Repair(image, mask);
+        var materialized = mask.Mask;
+        Check(materialized.GetPixel(30, 10).A == 255 && materialized.GetPixel(31, 10).A == 0
+            && materialized.GetPixel(10, 4).A == 0, "Materialized mask lost its offset or protected pixels.");
+        var fullRepair = MaskedBackgroundRepair.Repair(image, mask);
+        Check(compactRepair is { Confidence: VisualSafetyConfidence.High, Mode: InPlaceBackgroundMode.ComplexBacking, PatchPng: not null }
+            && fullRepair.Mode == compactRepair.Mode && fullRepair.PatchPng!.SequenceEqual(compactRepair.PatchPng),
+            "Compact and materialized mask repair disagree on the same gradient.");
+    }
+
     private static void ParentLineErasesWordBoundaryInk()
     {
         using var source = new Bitmap(120,40);
@@ -216,6 +258,19 @@ internal static class TranslationBatchTests
         var status = TranslationStatusText.FormatOverlayOutcome(TranslationRouteKind.Machine, outcome);
         Check(status.Contains("排版未显示 1 处") && !status.Contains("按规则保留"),
             "A rejected translation was described as intentional preservation.");
+
+        var networkFailure = outcome with
+        {
+            FailureStage = TranslationPipelineStage.Translation,
+            Status = "translation-failed",
+            Results = [new(false, string.Empty, "network-failed")],
+            LayoutRejections = [],
+        };
+        var failedStatus = TranslationStatusText.FormatOverlayOutcome(
+            TranslationRouteKind.DeepSeekFlash, networkFailure, interfaceLanguage: "en");
+        Check(failedStatus.Contains("Translation failed") && failedStatus.Contains("Network connection failed")
+            && !failedStatus.Contains("overlaid") && !failedStatus.Contains("available as text"),
+            "A failed network batch made an unsupported claim about visible or readable translations.");
     }
 
     private static void OptionalStyleCannotHideReadableText()

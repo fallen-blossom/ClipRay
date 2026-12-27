@@ -20,6 +20,13 @@ internal sealed class LiveTranslationStartupCoordinator
         _current = operation;
         try
         {
+            // A user-initiated restart owns the pending selection, including
+            // normal delays while the previous native call is unwinding.
+            var previousRetired = await LiveTranslationWorkerRegistry.WaitForRetirementAsync(
+                operation.Token, TimeSpan.FromSeconds(5));
+            operation.CheckCurrent();
+            if (!previousRetired)
+                throw new LiveTranslationPipelineException("stale-worker-still-running");
             // Start required warmup during selection, with the same owner.
             var warming = operation.Observe(warmup(operation));
             var selected = region ?? await operation.AwaitAsync(select(operation));
@@ -32,8 +39,8 @@ internal sealed class LiveTranslationStartupCoordinator
         catch (OperationCanceledException) when (operation.Token.IsCancellationRequested) { }
         finally
         {
-            if (ReferenceEquals(_current, operation)) _current = null;
-            operation.Finish();
+            try { operation.Finish(); }
+            finally { if (ReferenceEquals(_current, operation)) _current = null; }
         }
     }
     internal void Stop()
